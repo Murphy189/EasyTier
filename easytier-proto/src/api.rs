@@ -109,6 +109,12 @@ pub mod instance {
                 recovered: value.recovered,
                 duplicates: value.duplicates,
                 invalid_packets: value.invalid_packets,
+                adaptive: value.adaptive,
+                redundancy_percent: value.redundancy_percent,
+                peer_random_loss_permille: value.peer_random_loss_permille,
+                peer_burst_loss_permille: value.peer_burst_loss_permille,
+                loss_reports_rx: value.loss_reports_rx,
+                loss_reports_tx: value.loss_reports_tx,
             }
         }
     }

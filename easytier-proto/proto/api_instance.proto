@@ -432,4 +432,14 @@ message PeerConnFecStats {
   uint64 recovered = 8;
   uint64 duplicates = 9;
   uint64 invalid_packets = 10;
+  // Adaptive repair rate; zero unless both ends negotiated it.
+  bool adaptive = 11;
+  // Repairs currently sent per hundred sources.
+  uint32 redundancy_percent = 12;
+  // Loss the peer reports for what this end sends, in runs short enough to be
+  // random loss, and in longer runs, per thousand sources.
+  uint32 peer_random_loss_permille = 13;
+  uint32 peer_burst_loss_permille = 14;
+  uint64 loss_reports_rx = 15;
+  uint64 loss_reports_tx = 16;
 }

@@ -124,8 +124,11 @@ The Module owns a bounded sliding coding window, batch deadlines, incremental
 decoding and delivery deduplication. Independent FEC frames share the byte-8
 discriminator position with ordinary peer packets; ordinary packet types
 must stay below 64. UDP sessions remain ordinary transports.
-The Implementation neither interprets inner traffic nor introduces feedback,
-congestion actions or an independent security protocol. See
+With `enable_udp_fec_adaptive`, each receiver reports its measured short-run
+loss and each sender sizes its repair rate from those reports; long loss runs
+are treated as congestion and do not raise it. The Implementation neither
+interprets inner traffic nor introduces congestion actions or an independent
+security protocol. See
 [the wire and lifecycle contract](docs/udp-fec-design.md).
 Performance validation separates erasure recovery from congestion: the
 2026-10-29 diagnosis traced TCP variance to pre-rate bursts overflowing a

@@ -5,9 +5,9 @@ use crate::{
     packet::ZCPacket,
 };
 
-use super::{codec, wire};
+use super::{adaptive, codec, wire};
 
-const BATCH_SIZE: usize = 10;
+pub(super) const BATCH_SIZE: usize = 10;
 const BATCH_DELAY: Duration = Duration::from_millis(20);
 const SOURCE_LIFETIME: Duration = Duration::from_millis(100);
 
@@ -26,6 +26,8 @@ pub(super) struct Tx {
     batch_sources: usize,
     batch_repairs: usize,
     batch_started: Option<Instant>,
+    /// Repairs for a full batch of `BATCH_SIZE` sources.
+    repairs_per_batch: usize,
 }
 
 impl Tx {
@@ -39,7 +41,25 @@ impl Tx {
             batch_sources: 0,
             batch_repairs: 0,
             batch_started: None,
+            repairs_per_batch: adaptive::DEFAULT_REPAIRS,
         }
+    }
+
+    /// Changes the repair rate. Repairs already sent for the current batch
+    /// still count against it.
+    pub fn set_repairs_per_batch(&mut self, repairs: usize) {
+        self.repairs_per_batch = repairs.min(adaptive::MAX_REPAIRS);
+    }
+
+    /// Repairs earned so far by `sources` sources of the current batch.
+    fn earned(&self, sources: usize) -> usize {
+        sources * self.repairs_per_batch / BATCH_SIZE
+    }
+
+    /// Repairs owed when the batch ends with `sources` sources, rounded up
+    /// so that a short tail is still protected.
+    fn owed(&self, sources: usize) -> usize {
+        (sources * self.repairs_per_batch).div_ceil(BATCH_SIZE)
     }
 
     /// Preparing a source does not consume its ID or repair allowance. The
@@ -82,7 +102,7 @@ impl Tx {
 
     pub fn repairs_due(&self, now: Instant) -> bool {
         self.batch_sources == BATCH_SIZE
-            || self.batch_sources / 5 > self.batch_repairs
+            || self.earned(self.batch_sources) > self.batch_repairs
             || self
                 .batch_started
                 .is_some_and(|start| start + BATCH_DELAY <= now)
@@ -99,13 +119,14 @@ impl Tx {
                 .is_some_and(|start| start + BATCH_DELAY <= now);
         let total = if finished {
             // Preserve prompt tail protection without waiting for more sources.
-            self.batch_sources.div_ceil(5)
+            self.owed(self.batch_sources)
         } else {
             // Spend each whole repair allowance as soon as it is available.
-            self.batch_sources / 5
+            self.earned(self.batch_sources)
         };
-        let count = total - self.batch_repairs;
-        self.batch_repairs = total;
+        // The rate can drop within a batch; repairs already sent stay sent.
+        let count = total.saturating_sub(self.batch_repairs);
+        self.batch_repairs = self.batch_repairs.max(total);
         if finished {
             self.batch_sources = 0;
             self.batch_repairs = 0;
@@ -356,6 +377,54 @@ mod tests {
         assert_eq!(tx.cached_bytes(), 0);
         assert_eq!(tx.deadline(), None);
         assert!(tx.prepare(&source(8)).is_none());
+    }
+
+    #[test]
+    fn repair_rate_follows_the_configured_count() {
+        for (repairs, expected) in [(0, 0), (1, 1), (2, 2), (4, 4), (6, 6)] {
+            let mut tx = Tx::new(1400);
+            tx.set_repairs_per_batch(repairs);
+            let now = Instant::now();
+            let mut sent = 0;
+            for value in 0..BATCH_SIZE {
+                accept(&mut tx, value as u8, now);
+                sent += tx.take_repairs(now).len();
+            }
+            assert_eq!(sent, expected, "{repairs} repairs per batch");
+            assert!(tx.take_repairs(now + BATCH_DELAY).is_empty());
+        }
+    }
+
+    #[test]
+    fn short_batches_round_up_and_rate_changes_keep_sent_repairs() {
+        let now = Instant::now();
+        let mut tx = Tx::new(1400);
+        tx.set_repairs_per_batch(1);
+        accept(&mut tx, 1, now);
+        // One source of a batch at 10% still gets a tail repair.
+        assert_eq!(tx.take_repairs(now + BATCH_DELAY).len(), 1);
+
+        tx.set_repairs_per_batch(4);
+        for value in 0..5 {
+            accept(&mut tx, value, now + BATCH_DELAY);
+        }
+        assert_eq!(tx.take_repairs(now + BATCH_DELAY).len(), 2);
+        // Lowering the rate mid-batch neither takes back nor repeats them.
+        tx.set_repairs_per_batch(1);
+        for value in 5..10 {
+            accept(&mut tx, value, now + BATCH_DELAY);
+        }
+        assert!(tx.take_repairs(now + BATCH_DELAY).is_empty());
+        assert_eq!(tx.batch_sources, 0);
+
+        tx.set_repairs_per_batch(0);
+        accept(&mut tx, 10, now + BATCH_DELAY * 2);
+        assert!(tx.take_repairs(now + BATCH_DELAY * 3).is_empty());
+        assert_eq!(tx.batch_sources, 0);
+        assert_eq!(
+            tx.deadline().map(|at| at > now + BATCH_DELAY * 3),
+            Some(true)
+        );
     }
 
     #[test]

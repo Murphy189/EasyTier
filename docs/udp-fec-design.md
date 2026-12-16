@@ -29,6 +29,11 @@ connection, either endpoint's explicit request includes that class in both
 directions. These flags do not activate FEC unless at least one endpoint also
 enables `enable_udp_fec`.
 
+`--enable-udp-fec-adaptive`, or the `enable_udp_fec_adaptive` TOML flag, lets
+each sender adapt its repair rate to the loss its peer measures. See
+[Adaptive repair rate](#adaptive-repair-rate). Like the other class flags, it
+does not activate FEC by itself.
+
 ## Ownership and data flow
 
 The `peers/conn/fec` Module owns encoding, decoding, duplicate delivery state,
@@ -61,9 +66,12 @@ or delivery. Cache maintenance does not cancel and restart an in-flight send.
 
 Original source frames are sent immediately. A batch ends after ten accepted
 new sources, or twenty milliseconds after its first accepted source. Later
-sources do not extend that deadline. Each nonempty batch generates
-`ceil(new_sources / 5)` repairs in total. The writer emits one repair after
-each five accepted sources, without waiting for the batch to fill. At the
+sources do not extend that deadline. With a rate of `k` repairs per full
+batch, each nonempty batch generates `ceil(new_sources * k / 10)` repairs in
+total, and the writer emits repair `r` once `r * 10 / k` sources have been
+accepted, without waiting for the batch to fill. The fixed rate is `k = 2`:
+one repair after each five sources, `ceil(new_sources / 5)` per batch. Only
+[adaptive FEC](#adaptive-repair-rate) changes `k`. At the
 deadline it sends only the remaining rounded-up tail allowance, subtracting
 repairs already sent. Early repairs do not restart the batch deadline.
 Sink backpressure can delay both sources and repairs.
@@ -94,12 +102,14 @@ fields use little-endian encoding:
 | Ordinary | Complete original peer packet, unchanged |
 | Source | `source_id:u64`, `0x40:u8`, complete original peer packet |
 | Repair | `first_source_id:u64`, `(0x80 \| source_count):u8`, `reserved_zero:u8`, `repair_id:u32`, coded symbol |
+| Feedback | `report_id:u64`, `0xc0:u8`, `reserved_zero:u8`, `expected:u32`, `received:u32`, `recovered:u32`, `random_lost:u32`, `burst_lost:u32` |
 
 The framing deliberately shares a discriminator position with ordinary peer
 packets: byte eight after the UDP tunnel header. For ordinary packets this
 byte is the existing peer packet type, whose values must remain below 64.
 For FEC frames its high two bits identify a source (`01`) or repair (`10`);
-`11` is reserved and invalid. Source frames require the exact value `0x40`.
+`11` is reserved for feedback, which requires the exact value `0xc0`, and other
+`11` values are invalid. Source frames require the exact value `0x40`.
 Repair frames use the low six bits for the source count, bounded to 1 through
 20, and require their reserved byte to be zero. Adding an ordinary peer packet
 type of 64 or above would violate this shared namespace and requires revisiting
@@ -149,6 +159,64 @@ The UDP session size limit is not the path MTU. Passive or forwarded traffic
 can produce outer packets up to sixteen bytes larger than ordinary sending.
 The configured TUN MTU must leave enough space for the actual path; this
 implementation does not add fragmentation or path MTU discovery.
+
+## Adaptive repair rate
+
+The fixed rate spends twenty percent of the packets on repairs whether the
+path loses nothing or several percent. Adaptive FEC sizes the rate from the
+loss the receiving end actually measures. It is negotiated separately from
+FEC: every endpoint that implements it advertises `udp-fec-adaptive-v1`, and
+`enable_udp_fec_adaptive` also advertises `udp-fec-adaptive-enabled`. It is
+active on a FEC connection when both endpoints advertise the first feature
+and either advertises the second. Otherwise both directions keep the fixed
+rate, and no feedback frame is sent, so peers without this feature see no
+change.
+
+Each endpoint measures the direction it receives. Source IDs are consecutive,
+so a jump in the highest delivered ID counts the sources missing in between.
+A run of up to three missing sources counts as random loss; a longer run
+counts as burst loss. A source that arrives after a later one is taken back
+from the loss counted for its gap. Sources recovered from repairs still count
+as lost, because the measurement describes the path, not the result. While
+sources arrive, the endpoint sends a feedback frame every two hundred
+milliseconds with the counts since its previous report. The writer sends it
+like a repair, outside the coding window.
+
+The sender keeps decayed totals of the reports, weighting a new report
+against the history by 0.5 when random loss rises and 0.8 when it falls. From
+the resulting random loss rate `p` it chooses the smallest `k` from 0 to 6
+for which a full batch of `10 + k` packets, each lost independently with
+probability `p`, loses more than `k` with a probability of at most 0.1%:
+
+| Random loss | Repairs per batch | Repair packets |
+| --- | --- | --- |
+| below 0.02% | 0 | 0% |
+| 0.02% to 0.43% | 1 | 10% |
+| 0.44% to 1.72% | 2 | 20% |
+| 1.73% to 3.67% | 3 | 30% |
+| 3.68% to 6.02% | 4 | 40% |
+| 6.03% to 8.56% | 5 | 50% |
+| 8.57% and above | 6 | 60% |
+
+Above about 8.6% the cap holds the rate at sixty percent, so the failure
+target is no longer met.
+
+A higher `k` applies to the next repair decision. A lower `k` applies only
+after five reports in a row asked for less, one step at a time, so a short
+quiet period does not remove protection. Without a report for two seconds,
+because the peer or the traffic stopped, the sender returns to `k = 2`. A
+report with an ID not above the last accepted one is ignored.
+
+Burst loss does not raise the rate. Long runs are typical of a queue that
+overflows, as in the measurements below, where congestion dropped 59 sources
+in a row. Repairs cannot recover a run longer than the coding window, and
+adding them would add load to the queue that is dropping packets. Burst loss
+is still reported in the statistics. This is not a congestion controller: it
+neither paces nor lowers the source rate.
+
+Peer connection statistics show whether adaptive FEC is active, the current
+repair percentage, the random and burst loss the peer reports in parts per
+thousand, and the number of feedback frames received and sent.
 
 ## Receive lifecycle
 
@@ -218,8 +286,9 @@ accounting is not a packet capture, and elapsed coding time is not process CPU
 time. It does not establish overall application performance or product-wide
 acceptance.
 
-This first implementation has no receiver feedback, network-dependent rate
-control, congestion actions, application classification, packing, or pacing.
+Apart from the opt-in adaptive repair rate, this implementation has no
+receiver feedback, network-dependent rate control, congestion actions,
+application classification, packing, or pacing.
 
 The component comparison is an explicitly invoked test, not part of the
 ordinary correctness suite. From the repository root, run it with:

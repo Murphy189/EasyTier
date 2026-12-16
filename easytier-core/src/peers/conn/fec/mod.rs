@@ -1,6 +1,7 @@
 //! Connection-local UDP erasure recovery. Original data is delivered without
 //! waiting for a coding batch; repair packets cover a bounded sliding window.
 
+mod adaptive;
 mod codec;
 mod io;
 mod send;
@@ -34,6 +35,9 @@ pub(crate) const FEATURE: &str = "udp-fec-v1";
 const ENABLED_FEATURE: &str = "udp-fec-enabled";
 const KCP_FEATURE: &str = "udp-fec-kcp";
 const QUIC_FEATURE: &str = "udp-fec-quic";
+/// Understands loss reports and adapts its repair rate to them.
+const ADAPTIVE_FEATURE: &str = "udp-fec-adaptive-v1";
+const ADAPTIVE_ENABLED_FEATURE: &str = "udp-fec-adaptive-enabled";
 // A passive endpoint and forwarded traffic need not use the local TUN MTU.
 // Bound the actual frame by the UDP session limit, not by the local MTU.
 // This is a datagram limit, not a guarantee about the underlay path MTU.
@@ -96,9 +100,21 @@ impl Rx {
     }
 }
 
+/// Adaptive repair rate of one connection. The meter measures what this end
+/// receives and reports it; the controller sets this end's sending rate from
+/// the peer's reports.
+#[derive(Default)]
+struct Adaptive {
+    meter: adaptive::LossMeter,
+    controller: adaptive::Controller,
+    next_report: u64,
+    reports_tx: u64,
+}
+
 struct State {
     phase: Phase,
     rx: Option<Rx>,
+    adaptive: Option<Adaptive>,
     encode_kcp: bool,
     encode_quic: bool,
     stats: PeerConnFecStats,
@@ -144,11 +160,12 @@ pub(crate) struct PeerConnFec {
 
 impl PeerConnFec {
     pub(crate) fn new(flags: &Flags, metrics: Option<PeerConnFecMetrics>) -> Self {
-        let mut local_features = vec![FEATURE.to_owned()];
+        let mut local_features = vec![FEATURE.to_owned(), ADAPTIVE_FEATURE.to_owned()];
         for (enabled, feature) in [
             (flags.enable_udp_fec, ENABLED_FEATURE),
             (flags.enable_udp_fec_kcp, KCP_FEATURE),
             (flags.enable_udp_fec_quic, QUIC_FEATURE),
+            (flags.enable_udp_fec_adaptive, ADAPTIVE_ENABLED_FEATURE),
         ] {
             if enabled {
                 local_features.push(feature.to_owned());
@@ -160,6 +177,7 @@ impl PeerConnFec {
                 // Every UDP connection can negotiate FEC, but ordinary
                 // connections do not allocate a decoder or delivery window.
                 rx: None,
+                adaptive: None,
                 encode_kcp: flags.enable_udp_fec_kcp,
                 encode_quic: flags.enable_udp_fec_quic,
                 stats: PeerConnFecStats::default(),
@@ -194,6 +212,18 @@ impl PeerConnFec {
             state.encode_kcp |= features.iter().any(|feature| feature == KCP_FEATURE);
             state.encode_quic |= features.iter().any(|feature| feature == QUIC_FEATURE);
             state.stats.active = true;
+            // Like FEC itself, one end's request is enough once both ends
+            // understand loss reports.
+            let adaptive_supported = features.iter().any(|feature| feature == ADAPTIVE_FEATURE);
+            let adaptive_requested = self
+                .local_features
+                .iter()
+                .chain(features)
+                .any(|feature| feature == ADAPTIVE_ENABLED_FEATURE);
+            if adaptive_supported && adaptive_requested {
+                state.adaptive = Some(Adaptive::default());
+                state.stats.adaptive = true;
+            }
         } else {
             state.phase = Phase::Disabled;
             state.rx = None;
@@ -204,7 +234,41 @@ impl PeerConnFec {
     }
 
     pub(crate) fn stats(&self) -> PeerConnFecStats {
-        self.state.lock().stats
+        let state = self.state.lock();
+        let mut stats = state.stats;
+        if let Some(adaptive) = &state.adaptive {
+            let controller = &adaptive.controller;
+            stats.redundancy_percent = (controller.current() * 100 / send::BATCH_SIZE) as u32;
+            stats.peer_random_loss_permille = (controller.random_loss() * 1000.0).round() as u32;
+            stats.peer_burst_loss_permille = (controller.burst_loss() * 1000.0).round() as u32;
+            stats.loss_reports_rx = controller.reports();
+            stats.loss_reports_tx = adaptive.reports_tx;
+        }
+        stats
+    }
+
+    /// Repairs per full batch this end should send now.
+    fn repairs_per_batch(&self, now: Instant) -> usize {
+        let mut state = self.state.lock();
+        let active = state.phase == Phase::Active;
+        match state.adaptive.as_mut() {
+            Some(adaptive) if active => adaptive.controller.repairs(now),
+            _ => adaptive::DEFAULT_REPAIRS,
+        }
+    }
+
+    /// A loss report for the peer, once one is due.
+    fn take_report(&self, now: Instant) -> Option<ZCPacket> {
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active {
+            return None;
+        }
+        let adaptive = state.adaptive.as_mut()?;
+        let report = adaptive.meter.take_report(now)?;
+        let sequence = adaptive.next_report;
+        adaptive.next_report += 1;
+        adaptive.reports_tx += 1;
+        Some(wire::wrap_feedback(sequence, &report))
     }
 
     fn active(&self) -> bool {
@@ -254,6 +318,12 @@ impl PeerConnFec {
                     .front()
                     .map(|(at, _)| *at + codec::RECOVERY_LIFETIME),
             )
+            .chain(
+                state
+                    .adaptive
+                    .as_ref()
+                    .and_then(|adaptive| adaptive.meter.deadline()),
+            )
             .min()
     }
 
@@ -292,7 +362,15 @@ impl PeerConnFec {
                 }
                 None
             }
-            Phase::Disabled | Phase::Closed => None,
+            Phase::Disabled => {
+                // Without FEC there is nothing to report on; same as before
+                // feedback frames existed.
+                if wire::classify(&packet) == wire::FrameKind::Feedback {
+                    state.stats.invalid_packets += 1;
+                }
+                None
+            }
+            Phase::Closed => None,
         };
         drop(state);
         self.writer_wake.notify_one();
@@ -302,7 +380,17 @@ impl PeerConnFec {
     fn decode(state: &mut State, packet: ZCPacket, now: Instant) -> Option<ZCPacket> {
         let rx = state.rx.as_mut()?;
         rx.decoder.expire(now);
-        if wire::classify(&packet) == wire::FrameKind::Source {
+        let kind = wire::classify(&packet);
+        if kind == wire::FrameKind::Feedback {
+            match (state.adaptive.as_mut(), wire::parse_feedback(&packet)) {
+                (Some(adaptive), Some((sequence, report))) => {
+                    adaptive.controller.on_report(sequence, &report, now);
+                }
+                _ => state.stats.invalid_packets += 1,
+            }
+            return None;
+        }
+        if kind == wire::FrameKind::Source {
             let Some((id, peer)) = wire::parse_source(&packet, MAX_SYMBOL_SIZE) else {
                 state.stats.invalid_packets += 1;
                 return None;
@@ -316,6 +404,9 @@ impl PeerConnFec {
             }
             rx.decoder.source(id, peer, now);
             if rx.delivered.insert(id) {
+                if let Some(adaptive) = state.adaptive.as_mut() {
+                    adaptive.meter.on_source(id, now);
+                }
                 wire::restore_peer(peer)
             } else {
                 state.stats.duplicates += 1;
@@ -352,6 +443,9 @@ impl PeerConnFec {
                     continue;
                 };
                 if rx.delivered.insert(id) {
+                    if let Some(adaptive) = state.adaptive.as_mut() {
+                        adaptive.meter.on_recovered();
+                    }
                     state.stats.recovered += 1;
                     if let Some(metrics) = &state.metrics {
                         metrics.recovered.inc();

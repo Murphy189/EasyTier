@@ -88,6 +88,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.enable_udp_fec = flags.enable_udp_fec;
     result.enable_udp_fec_kcp = flags.enable_udp_fec_kcp;
     result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
+    result.enable_udp_fec_adaptive = flags.enable_udp_fec_adaptive;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -578,6 +579,7 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec: self.enable_udp_fec,
             enable_udp_fec_kcp: self.enable_udp_fec_kcp,
             enable_udp_fec_quic: self.enable_udp_fec_quic,
+            enable_udp_fec_adaptive: self.enable_udp_fec_adaptive,
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
@@ -965,21 +967,24 @@ records = [
                 config.enable_udp_fec,
                 config.enable_udp_fec_kcp,
                 config.enable_udp_fec_quic,
+                config.enable_udp_fec_adaptive,
             ]
         };
         for enabled in [
-            [None; 3],
-            [Some(false); 3],
-            [Some(true); 3],
-            [Some(true), None, None],
-            [None, Some(true), None],
-            [None, None, Some(true)],
-            [Some(true), Some(false), Some(true)],
+            [None; 4],
+            [Some(false); 4],
+            [Some(true); 4],
+            [Some(true), None, None, None],
+            [None, Some(true), None, None],
+            [None, None, Some(true), None],
+            [None, None, None, Some(true)],
+            [Some(true), Some(false), Some(true), Some(false)],
         ] {
             let input = NetworkConfig {
                 enable_udp_fec: enabled[0],
                 enable_udp_fec_kcp: enabled[1],
                 enable_udp_fec_quic: enabled[2],
+                enable_udp_fec_adaptive: enabled[3],
                 ..standalone_config()
             };
             let config = input.gen_config().unwrap();
@@ -989,6 +994,7 @@ records = [
                     patch.enable_udp_fec,
                     patch.enable_udp_fec_kcp,
                     patch.enable_udp_fec_quic,
+                    patch.enable_udp_fec_adaptive,
                 ],
                 enabled
             );
@@ -998,6 +1004,7 @@ records = [
                     flags.enable_udp_fec,
                     flags.enable_udp_fec_kcp,
                     flags.enable_udp_fec_quic,
+                    flags.enable_udp_fec_adaptive,
                 ],
                 enabled.map(|value| value.unwrap_or(false))
             );

@@ -127,6 +127,10 @@ async fn writer<F: TunnelFilter + 'static>(
             let now = Instant::now();
             fec.expire(now);
             tx.expire(now);
+            tx.set_repairs_per_batch(fec.repairs_per_batch(now));
+            if let Some(report) = fec.take_report(now) {
+                write_one(&mut sink, report, &fec, &mut tx).await?;
+            }
             if fec.active() && tx.repairs_due(now) {
                 for repair in tx.take_repairs(now) {
                     let bytes = repair.tunnel_payload().len() as u64;
