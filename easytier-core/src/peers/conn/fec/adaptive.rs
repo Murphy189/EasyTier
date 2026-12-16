@@ -52,6 +52,25 @@ pub(super) struct Report {
     pub burst_lost: u32,
 }
 
+/// Timing of a report, for the sender's rate control. Sent after the loss
+/// counts; a report without it is still a valid loss report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Timing {
+    /// The highest source ID received so far.
+    pub highest: u64,
+    /// How long ago that source arrived, so the sender can take the time it
+    /// waited for this report out of its round-trip sample.
+    pub hold_us: u32,
+    /// Bytes of all frames received on the connection during the interval.
+    pub received_bytes: u32,
+    /// The length of that interval.
+    pub interval_us: u32,
+}
+
+fn micros(duration: Duration) -> u32 {
+    u32::try_from(duration.as_micros()).unwrap_or(u32::MAX)
+}
+
 fn add(counter: &mut u32, value: u64) {
     *counter = counter.saturating_add(u32::try_from(value).unwrap_or(u32::MAX));
 }
@@ -60,9 +79,13 @@ fn add(counter: &mut u32, value: u64) {
 #[derive(Default)]
 pub(super) struct LossMeter {
     highest: Option<u64>,
+    /// When the highest source arrived.
+    highest_at: Option<Instant>,
     report: Report,
     /// When the first source of the pending report arrived.
     started: Option<Instant>,
+    /// When the previous report was taken, and the byte count then.
+    last_report: Option<(Instant, u64)>,
 }
 
 impl LossMeter {
@@ -91,6 +114,7 @@ impl LossMeter {
                 add(&mut self.report.expected, gap + 1);
                 add(&mut self.report.received, 1);
                 self.highest = Some(id);
+                self.highest_at = Some(now);
             }
         }
     }
@@ -104,12 +128,31 @@ impl LossMeter {
         self.started.map(|started| started + REPORT_INTERVAL)
     }
 
-    pub fn take_report(&mut self, now: Instant) -> Option<Report> {
-        if self.deadline()? > now {
+    /// `received_bytes` counts every byte received on the connection so far.
+    pub fn take_report(&mut self, now: Instant, received_bytes: u64) -> Option<(Report, Timing)> {
+        let started = self.started?;
+        if started + REPORT_INTERVAL > now {
             return None;
         }
         self.started = None;
-        Some(std::mem::take(&mut self.report))
+        // Measure from the previous report when traffic continued since; after
+        // a pause, from the first source of this interval.
+        let (since, bytes_before) = match self.last_report {
+            Some((at, bytes)) if started.saturating_duration_since(at) < REPORT_INTERVAL => {
+                (at, bytes)
+            }
+            _ => (started, received_bytes),
+        };
+        self.last_report = Some((now, received_bytes));
+        let timing = Timing {
+            highest: self.highest.unwrap_or_default(),
+            hold_us: self
+                .highest_at
+                .map_or(0, |at| micros(now.saturating_duration_since(at))),
+            received_bytes: u32::try_from(received_bytes - bytes_before).unwrap_or(u32::MAX),
+            interval_us: micros(now.saturating_duration_since(since)),
+        };
+        Some((std::mem::take(&mut self.report), timing))
     }
 }
 
@@ -273,13 +316,13 @@ mod tests {
     fn meter_splits_short_and_long_runs() {
         let now = Instant::now();
         let mut meter = LossMeter::default();
-        assert_eq!(meter.take_report(now), None);
+        assert_eq!(meter.take_report(now, 0), None);
         for id in [0, 1, 3, 4, 8, 9, 20] {
             meter.on_source(id, now);
         }
         meter.on_recovered();
-        assert_eq!(meter.take_report(now), None);
-        let report = meter.take_report(now + REPORT_INTERVAL).unwrap();
+        assert_eq!(meter.take_report(now, 0), None);
+        let (report, _) = meter.take_report(now + REPORT_INTERVAL, 0).unwrap();
         assert_eq!(
             report,
             Report {
@@ -295,8 +338,40 @@ mod tests {
         // The next report starts empty but keeps the position.
         assert_eq!(meter.deadline(), None);
         meter.on_source(21, now + REPORT_INTERVAL);
-        let report = meter.take_report(now + REPORT_INTERVAL * 2).unwrap();
+        let (report, _) = meter.take_report(now + REPORT_INTERVAL * 2, 0).unwrap();
         assert_eq!((report.expected, report.received), (1, 1));
+    }
+
+    #[test]
+    fn meter_reports_timing_for_rate_control() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let mut meter = LossMeter::default();
+        meter.on_source(0, now);
+        meter.on_source(5, now + ms(150));
+        let (_, timing) = meter.take_report(now + ms(200), 10_000).unwrap();
+        // The first interval starts with the first source.
+        assert_eq!(
+            timing,
+            Timing {
+                highest: 5,
+                hold_us: 50_000,
+                received_bytes: 0,
+                interval_us: 200_000,
+            }
+        );
+        // Continuous traffic: the next interval starts at the previous
+        // report and counts the bytes since then.
+        meter.on_source(6, now + ms(250));
+        let (_, timing) = meter.take_report(now + ms(450), 60_000).unwrap();
+        assert_eq!(
+            (timing.highest, timing.received_bytes, timing.interval_us),
+            (6, 50_000, 250_000)
+        );
+        // After a pause the idle time is not counted.
+        meter.on_source(7, now + ms(2000));
+        let (_, timing) = meter.take_report(now + ms(2200), 61_000).unwrap();
+        assert_eq!((timing.received_bytes, timing.interval_us), (0, 200_000));
     }
 
     #[test]
@@ -306,7 +381,7 @@ mod tests {
         meter.on_source(0, now);
         meter.on_source(2, now);
         meter.on_source(1, now);
-        let report = meter.take_report(now + REPORT_INTERVAL).unwrap();
+        let (report, _) = meter.take_report(now + REPORT_INTERVAL, 0).unwrap();
         assert_eq!(report.expected, 3);
         assert_eq!(report.received, 3);
         assert_eq!(report.random_lost, 0);

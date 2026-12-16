@@ -115,6 +115,12 @@ pub mod instance {
                 peer_burst_loss_permille: value.peer_burst_loss_permille,
                 loss_reports_rx: value.loss_reports_rx,
                 loss_reports_tx: value.loss_reports_tx,
+                pacing: value.pacing,
+                pacing_rate_bps: value.pacing_rate_bps,
+                bandwidth_estimate_bps: value.bandwidth_estimate_bps,
+                min_rtt_us: value.min_rtt_us,
+                rtt_us: value.rtt_us,
+                pacing_congestion_events: value.pacing_congestion_events,
             }
         }
     }

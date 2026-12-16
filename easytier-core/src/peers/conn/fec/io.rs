@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-use super::{PeerConnFec, send::Tx, wire};
+use super::{PeerConnFec, pacing::Pacer, send::Tx, wire};
 
 pub(crate) struct PeerConnFecIo {
     sender: Option<MpscTunnelSender>,
@@ -111,6 +111,29 @@ async fn write_one(
     }
 }
 
+/// Waits until the pacer lets the next packet go. Returns false once the
+/// connection closed.
+async fn wait_for_pacer(pacer: &mut Pacer, fec: &PeerConnFec) -> bool {
+    let Some(mut target) = pacer.wait_until(Instant::now()) else {
+        return true;
+    };
+    fec.set_pacing_limited();
+    loop {
+        tokio::select! {
+            _ = sleep_until(target) => pacer.woke(target, Instant::now()),
+            _ = fec.writer_wake.notified() => {
+                if fec.closed() {
+                    return false;
+                }
+            }
+        }
+        match pacer.wait_until(Instant::now()) {
+            Some(next) => target = next,
+            None => return true,
+        }
+    }
+}
+
 async fn writer<F: TunnelFilter + 'static>(
     mut receiver: MpscTunnelReceiver,
     mut sink: Pin<Box<dyn ZCPacketSink>>,
@@ -119,6 +142,7 @@ async fn writer<F: TunnelFilter + 'static>(
 ) {
     let _close = CloseOnDrop(fec.clone());
     let mut tx = Tx::new(super::MAX_SYMBOL_SIZE);
+    let mut pacer = Pacer::default();
     let result: Result<(), TunnelError> = async {
         loop {
             if fec.closed() {
@@ -128,12 +152,17 @@ async fn writer<F: TunnelFilter + 'static>(
             fec.expire(now);
             tx.expire(now);
             tx.set_repairs_per_batch(fec.repairs_per_batch(now));
+            // Reports and repairs are not held back, but count against the
+            // rate, so the data after them waits for their share.
+            let rate = fec.pacing_rate(now);
             if let Some(report) = fec.take_report(now) {
+                pacer.sent(report.tunnel_payload().len(), rate, now);
                 write_one(&mut sink, report, &fec, &mut tx).await?;
             }
             if fec.active() && tx.repairs_due(now) {
                 for repair in tx.take_repairs(now) {
                     let bytes = repair.tunnel_payload().len() as u64;
+                    pacer.sent(bytes as usize, rate, Instant::now());
                     write_one(&mut sink, repair, &fec, &mut tx).await?;
                     let mut state = fec.state.lock();
                     state.stats.tx_repairs += 1;
@@ -157,12 +186,19 @@ async fn writer<F: TunnelFilter + 'static>(
             let Some(packet) = filter.before_send(packet) else {
                 continue;
             };
+            if !wait_for_pacer(&mut pacer, &fec).await {
+                return Ok(());
+            }
+            let rate = fec.pacing_rate(Instant::now());
             if fec.should_encode(&packet)
                 && let Some((id, frame)) = tx.prepare(&packet)
             {
                 let bytes = frame.tunnel_payload().len() as u64;
+                pacer.sent(bytes as usize, rate, Instant::now());
                 write_one(&mut sink, frame, &fec, &mut tx).await?;
-                tx.accepted(id, packet.tunnel_payload(), Instant::now());
+                let now = Instant::now();
+                tx.accepted(id, packet.tunnel_payload(), now);
+                fec.sent_source(id, now);
                 let mut state = fec.state.lock();
                 state.stats.tx_sources += 1;
                 state.stats.tx_source_bytes += bytes;
@@ -171,6 +207,7 @@ async fn writer<F: TunnelFilter + 'static>(
                     metrics.tx_source_bytes.add(bytes);
                 }
             } else {
+                pacer.sent(packet.tunnel_payload().len(), rate, Instant::now());
                 write_one(&mut sink, packet, &fec, &mut tx).await?;
             }
         }
@@ -209,6 +246,7 @@ impl<F: TunnelFilter + 'static> Stream for ReceiveStream<F> {
             }
             match this.stream.poll_next_unpin(cx) {
                 Poll::Ready(Some(Ok(packet))) => {
+                    this.fec.received_bytes(packet.tunnel_payload().len());
                     // Classify before any peer filter, even while handshaking.
                     // A framed datagram may overtake the last plain handshake;
                     // changing the parser with activation would misread it.

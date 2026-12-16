@@ -1979,6 +1979,7 @@ enabled = true
             "--enable-udp-fec-kcp",
             "--enable-udp-fec-quic",
             "--enable-udp-fec-adaptive",
+            "--enable-udp-pacing",
         ])
         .unwrap();
         assert_eq!(patch.enable_encryption, Some(true));
@@ -1994,6 +1995,7 @@ enabled = true
         assert_eq!(patch.enable_udp_fec_kcp, Some(true));
         assert_eq!(patch.enable_udp_fec_quic, Some(true));
         assert_eq!(patch.enable_udp_fec_adaptive, Some(true));
+        assert_eq!(patch.enable_udp_pacing, Some(true));
         assert_eq!(patch.enable_ipv6, None);
 
         let patch = parse_flags(&[
@@ -2006,12 +2008,15 @@ enabled = true
             "false",
             "--enable-udp-fec-adaptive",
             "false",
+            "--enable-udp-pacing",
+            "false",
         ])
         .unwrap();
         assert_eq!(patch.enable_udp_fec, Some(false));
         assert_eq!(patch.enable_udp_fec_kcp, Some(false));
         assert_eq!(patch.enable_udp_fec_quic, Some(false));
         assert_eq!(patch.enable_udp_fec_adaptive, Some(false));
+        assert_eq!(patch.enable_udp_pacing, Some(false));
 
         // A negated flag can be given bare, and bare means the value it states.
         let patch = parse_flags(&["easytier", "--disable-ipv6"]).unwrap();

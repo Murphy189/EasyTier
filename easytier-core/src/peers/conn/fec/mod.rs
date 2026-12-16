@@ -4,6 +4,7 @@
 mod adaptive;
 mod codec;
 mod io;
+mod pacing;
 mod send;
 mod wire;
 
@@ -13,7 +14,10 @@ mod tests;
 #[cfg(test)]
 mod bench;
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use futures::task::AtomicWaker;
 use parking_lot::Mutex;
@@ -38,6 +42,9 @@ const QUIC_FEATURE: &str = "udp-fec-quic";
 /// Understands loss reports and adapts its repair rate to them.
 const ADAPTIVE_FEATURE: &str = "udp-fec-adaptive-v1";
 const ADAPTIVE_ENABLED_FEATURE: &str = "udp-fec-adaptive-enabled";
+/// Sends timed loss reports and can pace its sending by them.
+const PACING_FEATURE: &str = "udp-pacing-v1";
+const PACING_ENABLED_FEATURE: &str = "udp-pacing-enabled";
 // A passive endpoint and forwarded traffic need not use the local TUN MTU.
 // Bound the actual frame by the UDP session limit, not by the local MTU.
 // This is a datagram limit, not a guarantee about the underlay path MTU.
@@ -100,15 +107,23 @@ impl Rx {
     }
 }
 
-/// Adaptive repair rate of one connection. The meter measures what this end
-/// receives and reports it; the controller sets this end's sending rate from
-/// the peer's reports.
+/// Loss reports of one connection. The meter measures what this end receives
+/// and reports it; the peer's reports set this end's repair rate, its pacing
+/// rate, or both, as negotiated.
 #[derive(Default)]
 struct Adaptive {
     meter: adaptive::LossMeter,
     controller: adaptive::Controller,
+    adapt_repairs: bool,
+    pacing: Option<Pacing>,
     next_report: u64,
     reports_tx: u64,
+}
+
+#[derive(Default)]
+struct Pacing {
+    controller: pacing::RateController,
+    history: pacing::SendHistory,
 }
 
 struct State {
@@ -156,16 +171,23 @@ pub(crate) struct PeerConnFec {
     writer_wake: Notify,
     reader_wake: AtomicWaker,
     local_features: Vec<String>,
+    /// Bytes of every frame received, for the timing of loss reports.
+    rx_bytes: AtomicU64,
 }
 
 impl PeerConnFec {
     pub(crate) fn new(flags: &Flags, metrics: Option<PeerConnFecMetrics>) -> Self {
-        let mut local_features = vec![FEATURE.to_owned(), ADAPTIVE_FEATURE.to_owned()];
+        let mut local_features = vec![
+            FEATURE.to_owned(),
+            ADAPTIVE_FEATURE.to_owned(),
+            PACING_FEATURE.to_owned(),
+        ];
         for (enabled, feature) in [
             (flags.enable_udp_fec, ENABLED_FEATURE),
             (flags.enable_udp_fec_kcp, KCP_FEATURE),
             (flags.enable_udp_fec_quic, QUIC_FEATURE),
             (flags.enable_udp_fec_adaptive, ADAPTIVE_ENABLED_FEATURE),
+            (flags.enable_udp_pacing, PACING_ENABLED_FEATURE),
         ] {
             if enabled {
                 local_features.push(feature.to_owned());
@@ -186,6 +208,7 @@ impl PeerConnFec {
             writer_wake: Notify::new(),
             reader_wake: AtomicWaker::new(),
             local_features,
+            rx_bytes: AtomicU64::new(0),
         }
     }
 
@@ -213,16 +236,26 @@ impl PeerConnFec {
             state.encode_quic |= features.iter().any(|feature| feature == QUIC_FEATURE);
             state.stats.active = true;
             // Like FEC itself, one end's request is enough once both ends
-            // understand loss reports.
-            let adaptive_supported = features.iter().any(|feature| feature == ADAPTIVE_FEATURE);
-            let adaptive_requested = self
-                .local_features
-                .iter()
-                .chain(features)
-                .any(|feature| feature == ADAPTIVE_ENABLED_FEATURE);
-            if adaptive_supported && adaptive_requested {
-                state.adaptive = Some(Adaptive::default());
-                state.stats.adaptive = true;
+            // understand loss reports. Both ends reach the same result, so
+            // each reports exactly when the other expects reports.
+            let negotiated = |capability: &str, request: &str| {
+                features.iter().any(|feature| feature == capability)
+                    && self
+                        .local_features
+                        .iter()
+                        .chain(features)
+                        .any(|feature| feature == request)
+            };
+            let adapt_repairs = negotiated(ADAPTIVE_FEATURE, ADAPTIVE_ENABLED_FEATURE);
+            let pacing = negotiated(PACING_FEATURE, PACING_ENABLED_FEATURE);
+            if adapt_repairs || pacing {
+                state.adaptive = Some(Adaptive {
+                    adapt_repairs,
+                    pacing: pacing.then(Pacing::default),
+                    ..Default::default()
+                });
+                state.stats.adaptive = adapt_repairs;
+                state.stats.pacing = pacing;
             }
         } else {
             state.phase = Phase::Disabled;
@@ -238,13 +271,75 @@ impl PeerConnFec {
         let mut stats = state.stats;
         if let Some(adaptive) = &state.adaptive {
             let controller = &adaptive.controller;
-            stats.redundancy_percent = (controller.current() * 100 / send::BATCH_SIZE) as u32;
+            if adaptive.adapt_repairs {
+                stats.redundancy_percent = (controller.current() * 100 / send::BATCH_SIZE) as u32;
+            }
             stats.peer_random_loss_permille = (controller.random_loss() * 1000.0).round() as u32;
             stats.peer_burst_loss_permille = (controller.burst_loss() * 1000.0).round() as u32;
             stats.loss_reports_rx = controller.reports();
             stats.loss_reports_tx = adaptive.reports_tx;
+            if let Some(pacing) = &adaptive.pacing {
+                let controller = &pacing.controller;
+                let bits = |rate: f64| (rate * 8.0).round() as u64;
+                stats.bandwidth_estimate_bps = controller.bandwidth().map_or(0, bits);
+                stats.min_rtt_us = controller
+                    .min_rtt()
+                    .map_or(0, |rtt| rtt.as_micros().try_into().unwrap_or(u32::MAX));
+                stats.rtt_us = controller
+                    .rtt()
+                    .map_or(0, |rtt| rtt.as_micros().try_into().unwrap_or(u32::MAX));
+                stats.pacing_congestion_events = controller.congestion_events();
+            }
         }
         stats
+    }
+
+    /// The rate to pace sending at, in bytes per second; none if unpaced.
+    fn pacing_rate(&self, now: Instant) -> Option<f64> {
+        let mut state = self.state.lock();
+        if state.phase != Phase::Active {
+            return None;
+        }
+        let rate = state
+            .adaptive
+            .as_mut()?
+            .pacing
+            .as_mut()?
+            .controller
+            .pacing_rate(now);
+        state.stats.pacing_rate_bps = rate.map_or(0, |rate| (rate * 8.0).round() as u64);
+        rate
+    }
+
+    /// The writer held a packet back for the pacer.
+    fn set_pacing_limited(&self) {
+        if let Some(pacing) = self
+            .state
+            .lock()
+            .adaptive
+            .as_mut()
+            .and_then(|adaptive| adaptive.pacing.as_mut())
+        {
+            pacing.controller.set_limited();
+        }
+    }
+
+    /// A source frame went out.
+    fn sent_source(&self, id: u64, now: Instant) {
+        if let Some(pacing) = self
+            .state
+            .lock()
+            .adaptive
+            .as_mut()
+            .and_then(|adaptive| adaptive.pacing.as_mut())
+        {
+            pacing.history.record(id, now);
+        }
+    }
+
+    /// Counts a frame received on the connection, of any kind.
+    fn received_bytes(&self, bytes: usize) {
+        self.rx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /// Repairs per full batch this end should send now.
@@ -252,7 +347,7 @@ impl PeerConnFec {
         let mut state = self.state.lock();
         let active = state.phase == Phase::Active;
         match state.adaptive.as_mut() {
-            Some(adaptive) if active => adaptive.controller.repairs(now),
+            Some(adaptive) if active && adaptive.adapt_repairs => adaptive.controller.repairs(now),
             _ => adaptive::DEFAULT_REPAIRS,
         }
     }
@@ -264,11 +359,13 @@ impl PeerConnFec {
             return None;
         }
         let adaptive = state.adaptive.as_mut()?;
-        let report = adaptive.meter.take_report(now)?;
+        let (report, timing) = adaptive
+            .meter
+            .take_report(now, self.rx_bytes.load(Ordering::Relaxed))?;
         let sequence = adaptive.next_report;
         adaptive.next_report += 1;
         adaptive.reports_tx += 1;
-        Some(wire::wrap_feedback(sequence, &report))
+        Some(wire::wrap_feedback(sequence, &report, Some(&timing)))
     }
 
     fn active(&self) -> bool {
@@ -383,8 +480,14 @@ impl PeerConnFec {
         let kind = wire::classify(&packet);
         if kind == wire::FrameKind::Feedback {
             match (state.adaptive.as_mut(), wire::parse_feedback(&packet)) {
-                (Some(adaptive), Some((sequence, report))) => {
+                (Some(adaptive), Some((sequence, report, timing))) => {
                     adaptive.controller.on_report(sequence, &report, now);
+                    if let (Some(pacing), Some(timing)) = (adaptive.pacing.as_mut(), timing) {
+                        let sent_at = pacing.history.sent_at(timing.highest);
+                        pacing
+                            .controller
+                            .on_report(sequence, &report, &timing, sent_at, now);
+                    }
                 }
                 _ => state.stats.invalid_packets += 1,
             }

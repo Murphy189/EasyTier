@@ -95,6 +95,8 @@ message Flags {
   // Adapt the UDP FEC repair rate to the loss the peer reports. Fields 48-52
   // are left for the relay traffic policy change.
   bool enable_udp_fec_adaptive = 53 [(easytier.flag) = { default: "false" }];
+  // Pace UDP FEC connections at the rate the peer's reports show.
+  bool enable_udp_pacing = 54 [(easytier.flag) = { default: "false" }];
 }
 
 

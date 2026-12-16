@@ -34,6 +34,10 @@ each sender adapt its repair rate to the loss its peer measures. See
 [Adaptive repair rate](#adaptive-repair-rate). Like the other class flags, it
 does not activate FEC by itself.
 
+`--enable-udp-pacing`, or the `enable_udp_pacing` TOML flag, makes each sender
+estimate the path's rate from the same reports and space its packets at that
+rate. See [Pacing](#pacing). It also requires an active FEC connection.
+
 ## Ownership and data flow
 
 The `peers/conn/fec` Module owns encoding, decoding, duplicate delivery state,
@@ -102,7 +106,7 @@ fields use little-endian encoding:
 | Ordinary | Complete original peer packet, unchanged |
 | Source | `source_id:u64`, `0x40:u8`, complete original peer packet |
 | Repair | `first_source_id:u64`, `(0x80 \| source_count):u8`, `reserved_zero:u8`, `repair_id:u32`, coded symbol |
-| Feedback | `report_id:u64`, `0xc0:u8`, `reserved_zero:u8`, `expected:u32`, `received:u32`, `recovered:u32`, `random_lost:u32`, `burst_lost:u32` |
+| Feedback | `report_id:u64`, `0xc0:u8`, `reserved_zero:u8`, `expected:u32`, `received:u32`, `recovered:u32`, `random_lost:u32`, `burst_lost:u32`, then optionally `highest_source_id:u64`, `hold_us:u32`, `received_bytes:u32`, `interval_us:u32` |
 
 The framing deliberately shares a discriminator position with ordinary peer
 packets: byte eight after the UDP tunnel header. For ordinary packets this
@@ -218,6 +222,68 @@ Peer connection statistics show whether adaptive FEC is active, the current
 repair percentage, the random and burst loss the peer reports in parts per
 thousand, and the number of feedback frames received and sent.
 
+## Pacing
+
+Policers and shallow queues on the path, such as an ISP's limit on UDP,
+drop whatever arrives above their rate, often in bursts. Pacing keeps the
+sender at about the rate the path delivers and spaces its packets evenly, so
+the excess waits or is dropped in this end's send queue instead, where the
+inner traffic's own congestion control reacts to it.
+
+Pacing is negotiated like adaptive FEC: every endpoint that implements it
+advertises `udp-pacing-v1`, and `enable_udp_pacing` also advertises
+`udp-pacing-enabled`. It is active on a FEC connection when both endpoints
+advertise the first feature and either advertises the second. Both ends then
+send loss reports, as described for the adaptive repair rate, whether or not
+the repair rate itself adapts. Pacing applies to both directions.
+
+Each report carries timing fields after the loss counts: the highest source
+ID received, how long ago it arrived, and the bytes of all frames received
+over the report's interval with the interval's length. The first interval
+after a pause has no byte count. Older peers ignore the extra fields, and a
+report without them is a plain loss report.
+
+The sender records when it sent each recent source. A report's round-trip
+sample is the time since its highest source was sent, minus the time the
+report waited. The delivery rate is the received bytes over the interval. The
+estimate is the highest rate of the last ten reports, about two seconds, and
+the round-trip baseline is the lowest sample of the last ten seconds. A rate
+sample below the estimate counts only if the writer held packets back for the
+pacer during that interval; otherwise there was less to send, not less
+capacity.
+
+The writer sends at a gain times the estimate:
+
+- At the start, twice the estimate, until the estimate grows by less than 25%
+  over three reports, loss exceeds 5%, or the round trip grows.
+- Then three quarters for one report, to drain the queue the start built.
+- Then a cycle of eight reports: one at 1.25 times the estimate to probe for
+  more, one at 0.75 to drain what the probe queued, and six at the estimate.
+
+A policer delivers its rate however much is sent to it, so the estimate
+follows it without having to interpret loss. Loss lowers the estimate only
+when a probe loses noticeably more than ordinary sending does, by two
+percentage points or half the ordinary loss, whichever is more. Constant
+random loss therefore does not lower the rate. When the round trip stays
+above the baseline by a quarter of it, and by at least five milliseconds, for
+two reports while the writer was holding packets back, a queue is standing on
+the path: the estimate drops to the current delivery rate and the writer
+drains for a report. A probe that delivers 20% above the estimate restarts
+the search, since the estimate had been limited by demand.
+
+Every packet from the connection's send queue, data or control, waits for
+its turn. Reports and repairs go out without waiting but count against the
+rate, so the packets after them wait for their share. The pacer lets up to two milliseconds of sending
+accumulate as credit, more if its timer wakes late, up to twenty
+milliseconds, and at least two full packets. While the writer waits, packets
+queue in the connection's send queue, whose usual limits and expiry apply.
+The pacing rate is at least 256 kbit/s. Without a report for two seconds the
+estimate is discarded and sending is unpaced until reports resume.
+
+Peer connection statistics show whether pacing is active, the current pacing
+rate and bandwidth estimate, the smoothed and lowest round-trip time, and how
+often loss or delay cut the estimate back.
+
 ## Receive lifecycle
 
 An original source is delivered immediately after unwrapping. Repair equations
@@ -286,9 +352,9 @@ accounting is not a packet capture, and elapsed coding time is not process CPU
 time. It does not establish overall application performance or product-wide
 acceptance.
 
-Apart from the opt-in adaptive repair rate, this implementation has no
-receiver feedback, network-dependent rate control, congestion actions,
-application classification, packing, or pacing.
+Apart from the opt-in adaptive repair rate and pacing, this implementation
+has no receiver feedback, network-dependent rate control, congestion actions,
+application classification, or packing.
 
 The component comparison is an explicitly invoked test, not part of the
 ordinary correctness suite. From the repository root, run it with:

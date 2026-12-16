@@ -218,6 +218,9 @@ core_clap:
   enable_udp_fec_adaptive:
     en: "adapt the UDP forward error correction repair rate to the packet loss the peer measures, instead of always sending one repair for every five packets; takes effect when both peers support it and either enables it"
     zh-CN: "根据对端测得的丢包率动态调整 UDP 前向纠错的冗余比例，而不是固定每 5 个包发 1 个纠错包；双方都支持且任一端开启时生效"
+  enable_udp_pacing:
+    en: "on UDP connections with forward error correction, estimate the available bandwidth from the peer's reports and space packets at that rate instead of sending in bursts; takes effect when both peers support it and either enables it"
+    zh-CN: "在启用前向纠错的 UDP 连接上，根据对端回报估算可用带宽，按该速率平滑发送数据包而不是突发发送；双方都支持且任一端开启时生效"
   relay_all_peer_rpc:
     en: "relay all peer rpc packets, even if the peer is not in the relay network whitelist. this can help peers not in relay network whitelist to establish p2p connection."
     zh-CN: "转发所有对等节点的RPC数据包，即使对等节点不在转发网络白名单中。这可以帮助白名单外网络中的对等节点建立P2P连接。"

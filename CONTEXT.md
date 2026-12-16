@@ -126,8 +126,10 @@ discriminator position with ordinary peer packets; ordinary packet types
 must stay below 64. UDP sessions remain ordinary transports.
 With `enable_udp_fec_adaptive`, each receiver reports its measured short-run
 loss and each sender sizes its repair rate from those reports; long loss runs
-are treated as congestion and do not raise it. The Implementation neither
-interprets inner traffic nor introduces congestion actions or an independent
+are treated as congestion and do not raise it. With `enable_udp_pacing`, the
+reports also carry delivery timing, and each sender paces its packets at the
+delivery rate it estimates from them, probing periodically for more. The
+Implementation neither interprets inner traffic nor introduces an independent
 security protocol. See
 [the wire and lifecycle contract](docs/udp-fec-design.md).
 Performance validation separates erasure recovery from congestion: the
