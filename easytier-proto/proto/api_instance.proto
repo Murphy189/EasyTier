@@ -186,6 +186,48 @@ message GetForeignNetworkSummaryResponse {
   peer_rpc.RouteForeignNetworkSummary summary = 1;
 }
 
+// One path this node sends multipath data on.
+message MultipathPathStats {
+  uint32 path_id = 1;
+  // The connection's remote address, or the relay that forwards the path.
+  string label = 2;
+  bool relay = 3;
+  // Measured delivery rate; 0 until measured.
+  uint64 bandwidth_bps = 4;
+  uint64 rtt_us = 5;
+  uint64 sent_packets = 6;
+  uint64 sent_bytes = 7;
+  uint64 probes = 8;
+  bool alive = 9;
+}
+
+message MultipathDestinationStats {
+  uint32 peer_id = 1;
+  repeated MultipathPathStats paths = 2;
+}
+
+// What this node receives over multipath from one peer.
+message MultipathSourceStats {
+  uint32 peer_id = 1;
+  uint32 paths = 2;
+  uint64 received_packets = 3;
+  // Packets waiting in the reorder buffer.
+  uint32 buffered = 4;
+  // How long a gap is waited for before it is given up.
+  uint64 hold_us = 5;
+  uint64 in_order = 6;
+  uint64 reordered = 7;
+  uint64 late = 8;
+  uint64 gaps_skipped = 9;
+}
+
+message GetMultipathStatsRequest { InstanceIdentifier instance = 1; }
+
+message GetMultipathStatsResponse {
+  repeated MultipathDestinationStats destinations = 1;
+  repeated MultipathSourceStats sources = 2;
+}
+
 service PeerManageRpc {
   rpc ListPeer(ListPeerRequest) returns (ListPeerResponse);
   rpc ListPublicIpv6Info(ListPublicIpv6InfoRequest)
@@ -197,6 +239,8 @@ service PeerManageRpc {
   rpc ListGlobalForeignNetwork(ListGlobalForeignNetworkRequest)
       returns (ListGlobalForeignNetworkResponse);
   rpc ShowNodeInfo(ShowNodeInfoRequest) returns (ShowNodeInfoResponse);
+  rpc GetMultipathStats(GetMultipathStatsRequest)
+      returns (GetMultipathStatsResponse);
   rpc GetForeignNetworkSummary(GetForeignNetworkSummaryRequest)
       returns (GetForeignNetworkSummaryResponse);
 }

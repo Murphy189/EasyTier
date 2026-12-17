@@ -163,6 +163,13 @@ compatible with older peers.
 
 ## Observation
 
+`easytier-cli peer multipath` shows two tables. The first lists, for each
+peer this node sends to, each path with its measured bandwidth, round-trip
+time, and packets, bytes and probes sent. The second lists, for each peer
+this node receives from, the reorder buffer's state and counters. Add
+`-o json` for the raw values. The same data is available over the
+`PeerManageRpc.GetMultipathStats` RPC.
+
 `PeerManagerCore::multipath_stats` reports, for each destination, its paths
 and each path's measured bandwidth, round-trip time, packets, bytes, probes
 and liveness. For each source, it reports the packets received, the

@@ -1529,6 +1529,13 @@ mod tests {
             {
                 unreachable!("route configuration readback only uses ShowNodeInfo")
             }
+            async fn get_multipath_stats(
+                &self,
+                _: BaseController,
+                _: GetMultipathStatsRequest,
+            ) -> easytier::proto::rpc_types::error::Result<GetMultipathStatsResponse> {
+                unreachable!("route configuration readback only uses ShowNodeInfo")
+            }
             async fn show_node_info(
                 &self,
                 _: BaseController,

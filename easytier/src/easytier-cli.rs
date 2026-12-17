@@ -46,10 +46,11 @@ use easytier::{
                 AclManageRpc, AclManageRpcClientFactory, Connector, ConnectorManageRpc,
                 ConnectorManageRpcClientFactory, CredentialInfo, CredentialManageRpc,
                 CredentialManageRpcClientFactory, DumpRouteRequest, ForeignNetworkEntryPb,
-                GenerateCredentialRequest, GetAclStatsRequest, GetPrometheusStatsRequest,
-                GetStatsRequest, GetVpnPortalInfoRequest, GetWhitelistRequest,
-                GetWhitelistResponse, InstanceIdentifier, ListConnectorRequest,
-                ListCredentialsRequest, ListCredentialsResponse, ListForeignNetworkRequest,
+                GenerateCredentialRequest, GetAclStatsRequest, GetMultipathStatsRequest,
+                GetMultipathStatsResponse, GetPrometheusStatsRequest, GetStatsRequest,
+                GetVpnPortalInfoRequest, GetWhitelistRequest, GetWhitelistResponse,
+                InstanceIdentifier, ListConnectorRequest, ListCredentialsRequest,
+                ListCredentialsResponse, ListForeignNetworkRequest,
                 ListGlobalForeignNetworkRequest, ListMappedListenerRequest, ListPeerRequest,
                 ListPeerResponse, ListPortForwardRequest, ListPortForwardResponse,
                 ListPublicIpv6InfoRequest, ListPublicIpv6InfoResponse, ListRouteRequest,
@@ -220,6 +221,8 @@ enum PeerSubCommand {
     },
     /// List global foreign networks from the peer center
     ListGlobalForeign,
+    /// Show how multipath traffic is split over each peer's paths
+    Multipath,
 }
 
 #[derive(Args, Debug)]
@@ -1306,6 +1309,14 @@ struct PeerListData {
 }
 
 #[derive(serde::Serialize)]
+struct MultipathData {
+    #[serde(flatten)]
+    stats: GetMultipathStatsResponse,
+    #[serde(skip)]
+    hostnames: BTreeMap<u32, String>,
+}
+
+#[derive(serde::Serialize)]
 struct RouteListData {
     node_info: NodeInfo,
     peer_routes: Vec<PeerRoutePair>,
@@ -1741,6 +1752,27 @@ impl<'a> CommandHandler<'a> {
             )
             .await?
             .foreign_networks)
+    }
+
+    async fn fetch_multipath_data(&self) -> Result<MultipathData, Error> {
+        let stats = self
+            .get_peer_manager_client()
+            .await?
+            .get_multipath_stats(
+                BaseController::default(),
+                GetMultipathStatsRequest {
+                    instance: Some(self.instance_selector.clone()),
+                },
+            )
+            .await?;
+        let hostnames = self
+            .list_routes()
+            .await?
+            .routes
+            .into_iter()
+            .map(|route| (route.peer_id, route.hostname))
+            .collect();
+        Ok(MultipathData { stats, hostnames })
     }
 
     async fn fetch_route_list_data(&self) -> Result<RouteListData, Error> {
@@ -2425,6 +2457,105 @@ impl<'a> CommandHandler<'a> {
                         n.network_name, n.last_updated, n.version, n.peer_ids
                     );
                 }
+            }
+            Ok(())
+        })
+    }
+
+    async fn handle_multipath(&self) -> Result<(), Error> {
+        let results = self
+            .collect_instance_results(|handler| Box::pin(handler.fetch_multipath_data()))
+            .await?;
+        if self.verbose || *self.output_format == OutputFormat::Json {
+            return self.print_json_results(results);
+        }
+
+        #[derive(tabled::Tabled, serde::Serialize)]
+        struct SendPathItem {
+            peer: String,
+            path: u32,
+            via: String,
+            kind: &'static str,
+            bandwidth: String,
+            rtt_ms: String,
+            sent_packets: u64,
+            sent: String,
+            probes: u64,
+            alive: bool,
+        }
+
+        #[derive(tabled::Tabled, serde::Serialize)]
+        struct ReceiveItem {
+            peer: String,
+            paths: u32,
+            received_packets: u64,
+            buffered: u32,
+            hold_ms: String,
+            in_order: u64,
+            reordered: u64,
+            late: u64,
+            gaps_skipped: u64,
+        }
+
+        self.print_results(&results, |data| {
+            let peer_name = |peer_id: u32| match data.hostnames.get(&peer_id) {
+                Some(hostname) if !hostname.is_empty() => format!("{hostname} ({peer_id})"),
+                _ => peer_id.to_string(),
+            };
+            let sending: Vec<SendPathItem> = data
+                .stats
+                .destinations
+                .iter()
+                .flat_map(|destination| {
+                    destination.paths.iter().map(|path| SendPathItem {
+                        peer: peer_name(destination.peer_id),
+                        path: path.path_id,
+                        via: path.label.clone(),
+                        kind: if path.relay { "relay" } else { "direct" },
+                        bandwidth: if path.bandwidth_bps == 0 {
+                            "-".to_owned()
+                        } else {
+                            format!("{:.1} Mbit/s", path.bandwidth_bps as f64 / 1e6)
+                        },
+                        rtt_ms: format!("{:.1}", path.rtt_us as f64 / 1000.0),
+                        sent_packets: path.sent_packets,
+                        sent: format_size(path.sent_bytes, humansize::DECIMAL),
+                        probes: path.probes,
+                        alive: path.alive,
+                    })
+                })
+                .collect();
+            let receiving: Vec<ReceiveItem> = data
+                .stats
+                .sources
+                .iter()
+                .map(|source| ReceiveItem {
+                    peer: peer_name(source.peer_id),
+                    paths: source.paths,
+                    received_packets: source.received_packets,
+                    buffered: source.buffered,
+                    hold_ms: format!("{:.1}", source.hold_us as f64 / 1000.0),
+                    in_order: source.in_order,
+                    reordered: source.reordered,
+                    late: source.late,
+                    gaps_skipped: source.gaps_skipped,
+                })
+                .collect();
+
+            if sending.is_empty() && receiving.is_empty() {
+                println!("no multipath traffic");
+                return Ok(());
+            }
+            if !sending.is_empty() {
+                println!("Sending:");
+                print_output(&sending, self.output_format, &[], &[], self.no_trunc)?;
+            }
+            if !receiving.is_empty() {
+                if !sending.is_empty() {
+                    println!();
+                }
+                println!("Receiving:");
+                print_output(&receiving, self.output_format, &[], &[], self.no_trunc)?;
             }
             Ok(())
         })
@@ -3969,6 +4100,9 @@ async fn main() -> Result<(), Error> {
             }
             Some(PeerSubCommand::ListGlobalForeign) => {
                 handler.handle_global_foreign_network_list().await?;
+            }
+            Some(PeerSubCommand::Multipath) => {
+                handler.handle_multipath().await?;
             }
             None => {
                 handler.handle_peer_list().await?;
