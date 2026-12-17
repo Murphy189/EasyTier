@@ -56,6 +56,16 @@ There are at most four connections per peer, counting connections in both
 directions. Missing connections are tried again at most once a minute.
 These extra connections use the ordinary listeners and handshake.
 
+Hole punching works beside this. Without multipath, the UDP and TCP hole
+punchers skip a peer once it has any direct connection. With multipath on
+both ends they skip it only once it has an IPv4 connection, because hole
+punching only makes IPv4 connections. A peer reached over IPv6 is therefore
+still punched over IPv4 when that side is behind NAT, and the punched
+connection becomes a path of its own. The reverse also holds: when the IPv4
+connection came first from hole punching, the direct connector still adds
+the IPv6 one. A connection whose remote address cannot be read counts as
+IPv4, so punching does not repeat for it.
+
 ## Wire format
 
 A data packet sent over multipath keeps its peer header and payload. A
@@ -204,6 +214,7 @@ that ping and TCP still work.
 - Packet level adds delay of up to the hold time whenever a packet is lost
   and never arrives. TCP inside the tunnel may also treat the reordering
   that remains as loss.
-- Extra direct connections are only made from local IPv4 interfaces, and
-  only to listeners the peer can be reached on directly. No hole punching
-  is done for them.
+- Extra IPv4 connections from each local interface are only made to
+  listeners the peer can be reached on directly. Hole punching adds at most
+  one IPv4 connection, from the interface the operating system routes
+  through, and there is no hole punching over IPv6.

@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use crate::proto::common::PeerFeatureFlag;
 
 #[derive(Debug)]
@@ -63,9 +65,36 @@ pub fn should_background_p2p_with_peer(
     ) && (!lazy_p2p || feature_flag.map(|flag| flag.need_p2p).unwrap_or(false))
 }
 
+/// Whether the open direct connections to a multipath peer, given by their
+/// remote IPs, make hole punching to it pointless. Hole punching only makes
+/// IPv4 connections, so a peer reached only over IPv6 is still punched for an
+/// IPv4 path of its own. A remote IP that is not known counts as IPv4, so
+/// punching never repeats for a connection whose address cannot be read.
+pub fn multipath_conns_cover_punch<I>(remote_ips: I) -> bool
+where
+    I: IntoIterator<Item = Option<IpAddr>>,
+{
+    remote_ips
+        .into_iter()
+        .any(|ip| !ip.is_some_and(|ip| ip.is_ipv6()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipath_punches_peers_reached_only_over_ipv6() {
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::7".parse().unwrap();
+
+        assert!(!multipath_conns_cover_punch([]));
+        assert!(!multipath_conns_cover_punch([Some(v6)]));
+        assert!(!multipath_conns_cover_punch([Some(v6), Some(v6)]));
+        assert!(multipath_conns_cover_punch([Some(v6), Some(v4)]));
+        assert!(multipath_conns_cover_punch([Some(v4)]));
+        assert!(multipath_conns_cover_punch([Some(v6), None]));
+    }
 
     #[test]
     fn backoff_saturates_and_can_rollback() {

@@ -124,7 +124,8 @@ Each path runs the UDP pacing rate controller on per-path reports from the
 receiver. Flows stay on one path by default; `multipath_packet_level`
 spreads single packets by expected arrival and the receiver restores their
 order with an adaptive hold. The direct connector adds an IPv6 connection
-and one IPv4 connection per local interface for multipath peers. See
+and one IPv4 connection per local interface for multipath peers, and hole
+punching still adds an IPv4 connection to a peer reached only over IPv6. See
 [the design](docs/multipath-design.md).
 
 ## UDP FEC
