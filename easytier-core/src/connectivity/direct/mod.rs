@@ -65,6 +65,11 @@ const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
+/// With multipath, direct connections kept to one peer: one per address
+/// family and local interface, up to this many.
+const MAX_MULTIPATH_DIRECT_CONNS: usize = 4;
+/// How often missing multipath connections to a peer are tried again.
+const MULTIPATH_EXTEND_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_IPV6_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 const MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 
@@ -176,6 +181,8 @@ where
     options: DirectConnectorOptions,
     listener_blacklist: ExpiringSet<ListenerBlacklistKey>,
     peer_blacklist: ExpiringSet<PeerId>,
+    /// Peers whose extra multipath connections were tried recently.
+    multipath_extended: ExpiringSet<PeerId>,
 }
 
 impl<H> std::fmt::Debug for DirectConnectorData<H>
@@ -226,6 +233,7 @@ where
             options,
             listener_blacklist: ExpiringSet::default(),
             peer_blacklist: ExpiringSet::default(),
+            multipath_extended: ExpiringSet::default(),
         });
         let client = PeerTaskManager::new_with_external_signal(
             DirectConnectorLauncher(data.clone()),
@@ -325,6 +333,8 @@ where
         data.peer_blacklist.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
         let policy = data.peer_manager.p2p_policy_flags();
+        let multipath = data.peer_manager.multipath_enabled();
+        data.multipath_extended.cleanup();
         let now = Instant::now();
         data.peer_manager
             .get_route()
@@ -345,9 +355,19 @@ where
                     policy.disable_p2p,
                     policy.need_p2p,
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
+                let wants_connection =
+                    !data.peer_manager.has_directly_connected_conn(route.peer_id)
+                        || multipath
+                            && route
+                                .feature_flag
+                                .as_ref()
+                                .is_some_and(|flag| flag.multipath_v1)
+                            && !data.multipath_extended.contains(&route.peer_id)
+                            && data.peer_manager.list_conn_addrs(route.peer_id).len()
+                                < MAX_MULTIPATH_DIRECT_CONNS;
                 route.peer_id != my_peer_id
                     && (static_allowed || dynamic_allowed)
-                    && !data.peer_manager.has_directly_connected_conn(route.peer_id)
+                    && wants_connection
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
             .map(|route| route.peer_id)
@@ -356,6 +376,9 @@ where
 
     async fn launch_task(&self, peer_id: PeerId) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let data = self.0.clone();
+        if data.peer_manager.has_directly_connected_conn(peer_id) {
+            return tokio::spawn(async move { data.extend_multipath_conns(peer_id).await });
+        }
         tokio::spawn(async move { data.try_direct_connect(peer_id).await })
     }
 
@@ -368,6 +391,141 @@ impl<H> DirectConnectorData<H>
 where
     H: DirectConnectorHost,
 {
+    /// With multipath, adds the direct connections a peer still lacks: one
+    /// over IPv6 and, over IPv4, one from each local interface, so each
+    /// network the two nodes share becomes a path of its own.
+    async fn extend_multipath_conns(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
+        self.multipath_extended
+            .insert(dst_peer_id, MULTIPATH_EXTEND_INTERVAL);
+        let ip_list = self
+            .peer_manager
+            .get_peer_rpc_mgr()
+            .rpc_client()
+            .scoped_client::<DirectConnectorRpcClientFactory<BaseController>>(
+                self.peer_manager.my_peer_id(),
+                dst_peer_id,
+                self.peer_manager.network_name().to_owned(),
+            )
+            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .await?;
+
+        let mut listeners = ip_list
+            .listeners
+            .clone()
+            .into_iter()
+            .map(Into::<Url>::into)
+            .filter(|listener| listener.scheme() != "ring")
+            .filter(|listener| {
+                mapped_listener_port(listener).is_some()
+                    && matches!(listener.host(), Some(Host::Ipv4(_) | Host::Ipv6(_)))
+            })
+            .filter(|listener| {
+                self.options.enable_ipv6 || !matches!(listener.host(), Some(Host::Ipv6(_)))
+            })
+            .collect::<Vec<_>>();
+        listeners.sort_by_key(|listener| {
+            if listener.scheme() == self.options.default_protocol {
+                3
+            } else if listener.scheme() == "udp" {
+                2
+            } else {
+                1
+            }
+        });
+        let Some(scheme) = listeners
+            .last()
+            .map(|listener| listener.scheme().to_owned())
+        else {
+            return Ok(());
+        };
+        let mut candidates = Vec::new();
+        for listener in listeners
+            .iter()
+            .filter(|listener| listener.scheme() == scheme)
+        {
+            self.collect_direct_connect_candidates(&ip_list, listener, &mut candidates)
+                .await;
+        }
+        let (v6, v4): (Vec<Url>, Vec<Url>) = candidates
+            .into_iter()
+            .partition(|url| matches!(url.host(), Some(Host::Ipv6(_))));
+
+        let existing = self.peer_manager.list_conn_addrs(dst_peer_id);
+        let mut count = existing.len();
+        if count >= MAX_MULTIPATH_DIRECT_CONNS {
+            return Ok(());
+        }
+        let has_v6 = existing
+            .iter()
+            .any(|(_, remote)| remote.is_some_and(|ip| ip.is_ipv6()));
+        if !has_v6 {
+            for url in &v6 {
+                if self.connect_multipath(dst_peer_id, url, None).await.is_ok() {
+                    count += 1;
+                    break;
+                }
+            }
+        }
+
+        // IPv4 from every local interface that no connection uses yet. The
+        // socket layer binds each to the interface that owns the address.
+        let used: HashSet<IpAddr> = existing
+            .iter()
+            .filter_map(|(local, remote)| {
+                remote
+                    .is_some_and(|ip| ip.is_ipv4())
+                    .then_some(*local)
+                    .flatten()
+            })
+            .collect();
+        if v4.is_empty() || !self.options.bind_device || !self.options.allow_interface_bind {
+            return Ok(());
+        }
+        let local_ipv4s = self.host.interface_addrs().await?.interface_ipv4s;
+        let mut tasks = JoinSet::new();
+        for local in local_ipv4s
+            .into_iter()
+            .map(IpAddr::V4)
+            .filter(|local| !used.contains(local) && !local.is_loopback())
+            .take(MAX_MULTIPATH_DIRECT_CONNS.saturating_sub(count))
+        {
+            let data = self.clone();
+            let v4 = v4.clone();
+            tasks.spawn(async move {
+                for url in &v4 {
+                    if data
+                        .connect_multipath(dst_peer_id, url, Some(SocketAddr::new(local, 0)))
+                        .await
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+        let _ = tasks.join_all().await;
+        Ok(())
+    }
+
+    /// Dials one more direct connection to `dst_peer_id`, from `bind` if
+    /// given, whether or not one exists already.
+    async fn connect_multipath(
+        &self,
+        dst_peer_id: PeerId,
+        url: &Url,
+        bind: Option<SocketAddr>,
+    ) -> anyhow::Result<()> {
+        let (peer_id, conn_id) = self
+            .connect_ordinary_from(dst_peer_id, url.clone(), bind)
+            .await?;
+        if peer_id != dst_peer_id && !self.options.testing {
+            self.peer_manager.close_peer_conn(peer_id, &conn_id).await?;
+            anyhow::bail!("direct peer mismatch for {url}: expected {dst_peer_id}, got {peer_id}");
+        }
+        tracing::info!(%url, ?bind, dst_peer_id, "added a multipath direct connection");
+        Ok(())
+    }
+
     async fn try_direct_connect(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
         let backoffs_ms = [1000, 2000, 2000, 5000, 5000, 10000, 30000, 60000];
         let mut backoff_index = 0usize;
@@ -708,6 +866,17 @@ where
         dst_peer_id: PeerId,
         url: Url,
     ) -> anyhow::Result<(PeerId, PeerConnId)> {
+        self.connect_ordinary_from(dst_peer_id, url, None).await
+    }
+
+    /// Connects from `bind` if given; otherwise races every local address
+    /// when interface binding is on.
+    async fn connect_ordinary_from(
+        &self,
+        dst_peer_id: PeerId,
+        url: Url,
+        bind: Option<SocketAddr>,
+    ) -> anyhow::Result<(PeerId, PeerConnId)> {
         let transport = DirectTransport::from_url(&url)?;
         let normalized = convert_idn_to_ascii(url.clone())?;
         let default_port = mapped_listener_port(&normalized)
@@ -721,7 +890,12 @@ where
             self.options.socket_context(transport, IpVersion::Both),
         )
         .await?;
-        let bind_addrs = if self.options.bind_device
+        let bind_addrs = if let Some(bind) = bind {
+            if !transport.supports_interface_bind() || bind.is_ipv4() != remote_addr.is_ipv4() {
+                anyhow::bail!("cannot bind {bind} for {url}");
+            }
+            vec![bind]
+        } else if self.options.bind_device
             && self.options.allow_interface_bind
             && transport.supports_interface_bind()
         {
@@ -1424,6 +1598,7 @@ mod tests {
             options: DirectConnectorOptions::default(),
             listener_blacklist: ExpiringSet::default(),
             peer_blacklist: ExpiringSet::default(),
+            multipath_extended: ExpiringSet::default(),
         };
 
         let error = data

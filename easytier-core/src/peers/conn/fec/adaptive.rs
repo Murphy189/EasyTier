@@ -22,7 +22,7 @@ pub(super) const DEFAULT_REPAIRS: usize = 2;
 /// At most this many repairs per batch, i.e. 60% of the sources.
 pub(super) const MAX_REPAIRS: usize = 6;
 /// The receiver reports at most this often while it receives sources.
-pub(super) const REPORT_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const REPORT_INTERVAL: Duration = Duration::from_millis(200);
 /// Without a report for this long, the sender goes back to the default rate.
 const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 /// A run of up to this many lost sources counts as random loss.
@@ -39,7 +39,7 @@ const DECAY_FALLING: f64 = 0.8;
 
 /// What a receiver observed since its previous report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Report {
+pub(crate) struct Report {
     /// Sources the sender sent, judged from the source IDs.
     pub expected: u32,
     /// Sources that arrived themselves.
@@ -55,7 +55,7 @@ pub(super) struct Report {
 /// Timing of a report, for the sender's rate control. Sent after the loss
 /// counts; a report without it is still a valid loss report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Timing {
+pub(crate) struct Timing {
     /// The highest source ID received so far.
     pub highest: u64,
     /// How long ago that source arrived, so the sender can take the time it
@@ -77,7 +77,7 @@ fn add(counter: &mut u32, value: u64) {
 
 /// Counts arriving source IDs on the receive side.
 #[derive(Default)]
-pub(super) struct LossMeter {
+pub(crate) struct LossMeter {
     highest: Option<u64>,
     /// When the highest source arrived.
     highest_at: Option<Instant>,

@@ -111,6 +111,10 @@ pub enum PacketType {
     NoiseHandshakeMsg3 = 15,
     RelayHandshake = 20,
     RelayHandshakeAck = 21,
+    /// Data sent over multipath, with a trailer naming its path and order.
+    MultipathData = 22,
+    /// Per-path delivery reports from a multipath receiver.
+    MultipathFeedback = 23,
 
     // used internally,
     DataWithKcpSrcModified = 18,

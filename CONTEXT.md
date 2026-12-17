@@ -112,6 +112,21 @@ data plane. The Cloudflare Adapter is an inbound-only relay hosted by one named
 Durable Object. Their public configuration exposes only capabilities each Host
 can execute; guest ABI details and serialized TOML remain internal.
 
+## Multipath
+
+The `peers/multipath` Module sends the data to one peer over several paths
+at once: each of the peer's connections, relay peers connected to it and
+the public server, with `enable_multipath` and, for relays,
+`enable_multipath_relay`. The sender decides everything. It picks each
+packet's path before encryption, adds a 12-byte trailer and sends on that
+path; every node receives multipath data and advertises `multipath_v1`.
+Each path runs the UDP pacing rate controller on per-path reports from the
+receiver. Flows stay on one path by default; `multipath_packet_level`
+spreads single packets by expected arrival and the receiver restores their
+order with an adaptive hold. The direct connector adds an IPv6 connection
+and one IPv4 connection per local interface for multipath peers. See
+[the design](docs/multipath-design.md).
+
 ## UDP FEC
 
 The `peers/conn/fec` Module owns optional connection-local erasure recovery

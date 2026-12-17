@@ -23,7 +23,7 @@ use crate::foundation::time::{Duration, Instant};
 use super::adaptive::{Report, Timing};
 
 /// The lowest pacing rate, in bytes per second (256 kbit/s).
-pub(super) const MIN_RATE: f64 = 32_000.0;
+pub(crate) const MIN_RATE: f64 = 32_000.0;
 /// Delivery-rate samples kept for the estimate: about two seconds of reports.
 const BANDWIDTH_SAMPLES: usize = 10;
 /// Samples older than this no longer count, even if nothing replaced them.
@@ -62,7 +62,7 @@ enum Mode {
 }
 
 /// Estimates the path's rate from the peer's reports.
-pub(super) struct RateController {
+pub(crate) struct RateController {
     mode: Mode,
     samples: VecDeque<(Instant, f64)>,
     min_rtt: Option<(Duration, Instant)>,
@@ -288,7 +288,7 @@ impl RateController {
 
 /// When recent sources were sent, to time the reports that name them.
 #[derive(Default)]
-pub(super) struct SendHistory {
+pub(crate) struct SendHistory {
     sent: VecDeque<(u64, Instant)>,
 }
 

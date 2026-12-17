@@ -194,6 +194,7 @@ fn connector(
         options: DirectConnectorOptions::default(),
         listener_blacklist: ExpiringSet::default(),
         peer_blacklist: ExpiringSet::default(),
+        multipath_extended: ExpiringSet::default(),
     });
     (data, protocol, receiver)
 }

@@ -336,6 +336,64 @@ impl Peer {
         Ok(None)
     }
 
+    /// Sends on one particular connection, for multipath.
+    pub(crate) async fn send_on_conn(
+        &self,
+        conn_id: &PeerConnId,
+        msg: ZCPacket,
+    ) -> Result<(), Error> {
+        self.data_active.store(true, Ordering::Relaxed);
+        let conn = self
+            .conns
+            .get(conn_id)
+            .map(|conn| conn.value().clone())
+            .filter(|conn| !conn.is_closed())
+            .ok_or(Error::NotFound)?;
+        conn.send_msg(msg).await
+    }
+
+    /// The local and remote IP of each open connection, where the tunnel
+    /// records them.
+    pub(crate) fn list_conn_addrs(
+        &self,
+    ) -> Vec<(Option<std::net::IpAddr>, Option<std::net::IpAddr>)> {
+        fn ip_of(url: Option<crate::proto::common::Url>) -> Option<std::net::IpAddr> {
+            let url: url::Url = url?.url.parse().ok()?;
+            match url.host()? {
+                url::Host::Ipv4(ip) => Some(ip.into()),
+                url::Host::Ipv6(ip) => Some(ip.into()),
+                url::Host::Domain(_) => None,
+            }
+        }
+        self.conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed())
+            .map(|entry| {
+                let tunnel = entry.value().get_conn_info().tunnel.unwrap_or_default();
+                (ip_of(tunnel.local_addr), ip_of(tunnel.remote_addr))
+            })
+            .collect()
+    }
+
+    /// The open connections, with their measured latency (0 if unmeasured)
+    /// and a short description, for multipath.
+    pub(crate) fn list_conn_paths(&self) -> Vec<(PeerConnId, u64, String)> {
+        self.conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed())
+            .map(|entry| {
+                let conn = entry.value();
+                let label = conn
+                    .get_conn_info()
+                    .tunnel
+                    .and_then(|tunnel| tunnel.remote_addr)
+                    .map(|addr| addr.url)
+                    .unwrap_or_else(|| "direct".to_owned());
+                (conn.get_conn_id(), conn.get_stats().latency_us, label)
+            })
+            .collect()
+    }
+
     pub async fn close_peer_conn(&self, conn_id: &PeerConnId) -> Result<(), Error> {
         let has_key = self.conns.contains_key(conn_id);
         if !has_key {

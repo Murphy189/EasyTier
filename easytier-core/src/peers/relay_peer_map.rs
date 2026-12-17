@@ -74,6 +74,28 @@ pub trait RelayRouteTransport: Send + Sync {
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
     ) -> Result<(), Error>;
+
+    /// Sends through a chosen relay instead of the route's next hop.
+    async fn send_msg_via_relay(
+        &self,
+        _msg: ZCPacket,
+        _dst_peer_id: PeerId,
+        _relay: RelayHop,
+    ) -> Result<(), Error> {
+        Err(Error::RouteError(Some(
+            "relay selection is not supported".to_owned(),
+        )))
+    }
+}
+
+/// A relay chosen by the sender, for multipath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelayHop {
+    /// A directly connected peer of this network that forwards to the
+    /// destination.
+    Peer(PeerId),
+    /// The public server this node joined as a foreign client.
+    Foreign,
 }
 
 pub struct PeerMapRelayRouteTransport {
@@ -106,6 +128,23 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
             Err(Error::RouteError(Some(format!(
                 "next hop not found in direct peer map: {next_hop:?}"
             ))))
+        }
+    }
+
+    async fn send_msg_via_relay(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        relay: RelayHop,
+    ) -> Result<(), Error> {
+        match relay {
+            RelayHop::Peer(gateway) => self.peer_map.send_msg_directly(msg, gateway).await,
+            RelayHop::Foreign => match &self.foreign_network_client {
+                Some(client) => client.send_msg(msg, dst_peer_id).await,
+                None => Err(Error::RouteError(Some(
+                    "no foreign network client".to_owned(),
+                ))),
+            },
         }
     }
 }
@@ -246,9 +285,33 @@ impl RelayPeerMap {
 
     pub async fn send_msg(
         self: &Arc<Self>,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        policy: NextHopPolicy,
+    ) -> Result<(), Error> {
+        self.send_msg_with_relay(msg, dst_peer_id, policy, None)
+            .await
+    }
+
+    /// Sends through a chosen relay, in the end-to-end session like any
+    /// relayed packet. While the session is still being set up, the packet
+    /// waits with the others and then takes the route's next hop.
+    pub(crate) async fn send_msg_via_relay(
+        self: &Arc<Self>,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        relay: RelayHop,
+    ) -> Result<(), Error> {
+        self.send_msg_with_relay(msg, dst_peer_id, NextHopPolicy::LeastHop, Some(relay))
+            .await
+    }
+
+    async fn send_msg_with_relay(
+        self: &Arc<Self>,
         mut msg: ZCPacket,
         dst_peer_id: PeerId,
         policy: NextHopPolicy,
+        relay: Option<RelayHop>,
     ) -> Result<(), Error> {
         // Forwarded packets belong to the original sender's end-to-end session.
         // Do not establish another session or encrypt them at this hop.
@@ -256,7 +319,7 @@ impl RelayPeerMap {
             .peer_manager_header()
             .is_some_and(|hdr| hdr.from_peer_id.get() != self.my_peer_id)
         {
-            return self.send_via_next_hop(msg, dst_peer_id, policy).await;
+            return self.send_via(msg, dst_peer_id, policy, relay).await;
         }
 
         let now = Instant::now();
@@ -278,7 +341,24 @@ impl RelayPeerMap {
             }
         }
 
-        self.send_via_next_hop(msg, dst_peer_id, policy).await
+        self.send_via(msg, dst_peer_id, policy, relay).await
+    }
+
+    async fn send_via(
+        &self,
+        msg: ZCPacket,
+        dst_peer_id: PeerId,
+        policy: NextHopPolicy,
+        relay: Option<RelayHop>,
+    ) -> Result<(), Error> {
+        match relay {
+            Some(relay) => {
+                self.route_transport
+                    .send_msg_via_relay(msg, dst_peer_id, relay)
+                    .await
+            }
+            None => self.send_via_next_hop(msg, dst_peer_id, policy).await,
+        }
     }
 
     fn buffer_pending_packet(&self, dst_peer_id: PeerId, pkt: ZCPacket, policy: NextHopPolicy) {

@@ -65,11 +65,15 @@ use super::{
     error::Error,
     foreign_network::client::ForeignNetworkClient,
     foreign_network::{ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar},
+    multipath::{
+        Multipath, MultipathConfig,
+        sender::{PathInfo, PathKey},
+    },
     peer_center::instance::PeerCenterPeerManagerTrait,
     peer_rpc::{PeerRpcManager, PeerRpcManagerTransport},
     public_ipv6::{CorePublicIpv6Runtime, PublicIpv6Runtime},
     recv_packet_envelope_from_chan,
-    relay_peer_map::RelayPeerMap,
+    relay_peer_map::{RelayHop, RelayPeerMap},
     route::{
         ArcRoute, DisabledRoute, ForeignNetworkRouteInfoMap, NextHopPolicy, Route, RouteInterface,
         peer_ospf_route::PeerRoute,
@@ -767,6 +771,7 @@ pub struct PeerManagerCore {
     relay_peer_map: Arc<RelayPeerMap>,
     peer_connection_admission: PeerConnectionAdmission,
     outbound_packet_router: PeerOutboundPacketRouter,
+    multipath: Arc<Multipath>,
     recent_traffic: RecentTrafficTracker,
     peer_session_store: Arc<PeerSessionStore>,
     encryptor: Arc<dyn Encryptor + 'static>,
@@ -1093,6 +1098,9 @@ impl PeerManagerCore {
             peer_session_store.clone(),
         );
         let recent_traffic = RecentTrafficTracker::new(my_peer_id);
+        let multipath = Arc::new(Multipath::new(MultipathConfig::from_flags(
+            &context.flags(),
+        )));
         let peer_connection_admission = PeerConnectionAdmission::new(
             my_peer_id,
             context.clone(),
@@ -1118,6 +1126,7 @@ impl PeerManagerCore {
             traffic_metrics.clone(),
             acl_filter.clone(),
             is_secure_mode_enabled,
+            multipath.clone(),
             self_tx_counters.self_tx_packets.clone(),
             self_tx_counters.self_tx_bytes.clone(),
             self_tx_counters.compress_tx_bytes_before.clone(),
@@ -1140,6 +1149,7 @@ impl PeerManagerCore {
             relay_peer_map,
             peer_connection_admission,
             outbound_packet_router,
+            multipath,
             recent_traffic,
             peer_session_store,
             encryptor,
@@ -1159,6 +1169,13 @@ impl PeerManagerCore {
 
     pub fn my_peer_id(&self) -> PeerId {
         self.my_peer_id
+    }
+
+    /// The paths this node sends over to each multipath destination, and
+    /// what it received from multipath sources.
+    pub fn multipath_stats(&self) -> crate::peers::multipath::MultipathStats {
+        self.multipath
+            .stats(crate::foundation::time::Instant::now())
     }
 
     pub(crate) fn credential_manager(&self) -> Arc<CredentialManager> {
@@ -1601,6 +1618,23 @@ impl PeerManagerCore {
         }
     }
 
+    /// Whether this node sends over multiple paths, so more than one direct
+    /// connection to a peer is useful.
+    pub fn multipath_enabled(&self) -> bool {
+        MultipathConfig::from_flags(&self.context.flags()).enabled
+    }
+
+    /// The local and remote IP of each open connection to `peer_id`.
+    pub(crate) fn list_conn_addrs(
+        &self,
+        peer_id: PeerId,
+    ) -> Vec<(Option<std::net::IpAddr>, Option<std::net::IpAddr>)> {
+        self.peers
+            .get_peer_by_id(peer_id)
+            .map(|peer| peer.list_conn_addrs())
+            .unwrap_or_default()
+    }
+
     pub async fn add_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,
@@ -1871,6 +1905,7 @@ impl PeerManagerCore {
             self.traffic_metrics.clone(),
             self.context.stats_manager(),
             self.network_name.clone(),
+            self.multipath.clone(),
             self.counters.self_tx_packets.clone(),
             self.counters.self_tx_bytes.clone(),
             self.counters.compress_tx_bytes_before.clone(),
@@ -2452,6 +2487,10 @@ impl PeerMaintenanceTasks {
     }
 }
 
+/// Relay peers that take part in multipath to one destination, besides its
+/// own connections and the public server.
+const MULTIPATH_RELAY_PEERS: usize = 2;
+
 pub(crate) async fn try_compress_and_encrypt(
     compress_algo: CompressorAlgo,
     encryptor: &Arc<dyn Encryptor + 'static>,
@@ -2492,6 +2531,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     traffic_metrics: Arc<TrafficMetricRecorder>,
     acl_filter: Arc<AclFilter>,
     is_secure_mode_enabled: bool,
+    multipath: Arc<Multipath>,
     counters: PeerOutboundPacketRouterCounters,
 }
 
@@ -2512,6 +2552,7 @@ impl PeerOutboundPacketRouter {
         traffic_metrics: Arc<TrafficMetricRecorder>,
         acl_filter: Arc<AclFilter>,
         is_secure_mode_enabled: bool,
+        multipath: Arc<Multipath>,
         self_tx_packets: CounterHandle,
         self_tx_bytes: CounterHandle,
         compress_tx_bytes_before: CounterHandle,
@@ -2534,6 +2575,7 @@ impl PeerOutboundPacketRouter {
             traffic_metrics,
             acl_filter,
             is_secure_mode_enabled,
+            multipath,
             counters: PeerOutboundPacketRouterCounters {
                 self_tx_packets,
                 self_tx_bytes,
@@ -2541,6 +2583,194 @@ impl PeerOutboundPacketRouter {
                 compress_tx_bytes_after,
             },
         }
+    }
+
+    /// Looks the paths of `dst` up again when due, and returns whether data
+    /// to it goes over multiple paths now.
+    async fn multipath_ready(&self, dst: PeerId, p2p_only: bool) -> bool {
+        if !self.multipath.enabled() || dst == self.my_peer_id {
+            return false;
+        }
+        let now = crate::foundation::time::Instant::now();
+        if self.multipath.needs_refresh(dst, now) {
+            let config = MultipathConfig::from_flags(&self.context.flags());
+            self.multipath.set_config(config);
+            if !config.enabled {
+                return false;
+            }
+            let capable = self
+                .route
+                .get_peer_info(dst)
+                .await
+                .and_then(|info| info.feature_flag)
+                .is_some_and(|flag| flag.multipath_v1);
+            let paths = if capable {
+                self.discover_paths(dst, config.relay && !p2p_only).await
+            } else {
+                Vec::new()
+            };
+            self.multipath.set_paths(dst, capable, paths, now);
+        }
+        self.multipath.active(dst)
+    }
+
+    /// Every path to `dst`: its own connections and, with `relay`, the
+    /// peers that forward to it and the public server.
+    async fn discover_paths(&self, dst: PeerId, relay: bool) -> Vec<PathInfo> {
+        use crate::foundation::time::Duration;
+        let mut paths = Vec::new();
+        if let Some(peer) = self.peers.get_peer_by_id(dst) {
+            for (conn_id, latency_us, label) in peer.list_conn_paths() {
+                paths.push(PathInfo {
+                    key: PathKey::Conn(conn_id),
+                    rtt_hint: (latency_us > 0).then(|| Duration::from_micros(latency_us)),
+                    label,
+                });
+            }
+        }
+        if !relay {
+            return paths;
+        }
+        let mut gateways = Vec::new();
+        for gateway in self.peers.list_peers() {
+            if gateway == dst || gateway == self.my_peer_id {
+                continue;
+            }
+            let Some(info) = self.route.get_peer_info(gateway).await else {
+                continue;
+            };
+            let flag = info.feature_flag.unwrap_or_default();
+            if flag.avoid_relay_data || flag.is_credential_peer {
+                continue;
+            }
+            if !self.route.is_peer_connected_to(gateway, dst).await {
+                continue;
+            }
+            let latency_us = self
+                .peers
+                .get_peer_by_id(gateway)
+                .and_then(|peer| {
+                    peer.list_conn_paths()
+                        .into_iter()
+                        .map(|(_, latency_us, _)| latency_us)
+                        .filter(|latency_us| *latency_us > 0)
+                        .min()
+                })
+                .unwrap_or(0);
+            gateways.push((latency_us, gateway, info.hostname.unwrap_or_default()));
+        }
+        gateways.sort_by_key(|(latency_us, _, _)| {
+            if *latency_us == 0 {
+                u64::MAX
+            } else {
+                *latency_us
+            }
+        });
+        for (latency_us, gateway, hostname) in gateways.into_iter().take(MULTIPATH_RELAY_PEERS) {
+            paths.push(PathInfo {
+                key: PathKey::Gateway(gateway),
+                // Two hops of about the first hop's delay, until measured.
+                rtt_hint: (latency_us > 0).then(|| Duration::from_micros(latency_us * 2)),
+                label: format!("relay {hostname} ({gateway})"),
+            });
+        }
+        if self.foreign_network_client.has_next_hop(dst) {
+            paths.push(PathInfo {
+                key: PathKey::Foreign,
+                rtt_hint: None,
+                label: "public server".to_owned(),
+            });
+        }
+        paths
+    }
+
+    async fn send_on_path(&self, key: PathKey, msg: ZCPacket, dst: PeerId) -> Result<(), Error> {
+        match key {
+            PathKey::Conn(conn_id) => match self.peers.get_peer_by_id(dst) {
+                Some(peer) => peer.send_on_conn(&conn_id, msg).await,
+                None => Err(Error::NotFound),
+            },
+            PathKey::Gateway(gateway) => {
+                self.relay_peer_map
+                    .send_msg_via_relay(msg, dst, RelayHop::Peer(gateway))
+                    .await
+            }
+            PathKey::Foreign => {
+                self.relay_peer_map
+                    .send_msg_via_relay(msg, dst, RelayHop::Foreign)
+                    .await
+            }
+        }
+    }
+
+    /// Sends a data packet to `dst` over multipath. The packet's header
+    /// flags are final, and it is neither compressed nor encrypted yet: the
+    /// trailer goes between the two.
+    async fn send_multipath(
+        &self,
+        mut msg: ZCPacket,
+        dst: PeerId,
+        p2p_only: bool,
+    ) -> Result<(), Error> {
+        msg.for_each_packet_mut(|packet| {
+            if packet.flow_hash.is_none() {
+                packet.flow_hash = crate::packet::flow::parse_flow_hash(packet);
+            }
+        });
+        self.counters
+            .compress_tx_bytes_before
+            .add(msg.batch_buf_len() as u64);
+        DefaultCompressor {}
+            .compress(&mut msg, self.data_compress_algo)
+            .await
+            .with_context(|| "compress failed")?;
+
+        let mut result = Ok(());
+        for mut packet in msg.into_batch() {
+            let now = crate::foundation::time::Instant::now();
+            let flow = packet.flow_hash;
+            let key = self.multipath.prepare(dst, &mut packet, flow, now);
+            if !self.is_secure_mode_enabled {
+                self.encryptor
+                    .encrypt(&mut packet)
+                    .with_context(|| "encrypt failed")?;
+            }
+            let len = packet.buf_len() as u64;
+            self.counters.compress_tx_bytes_after.add(len);
+            let sent = match key {
+                Some(key) => {
+                    let sent = self.send_on_path(key, packet, dst).await;
+                    if sent.is_ok() {
+                        self.traffic_metrics
+                            .record_tx_batch(dst, PacketType::MultipathData as u8, len, 1)
+                            .await;
+                    } else if !matches!(&sent, Err(Error::Tunnel(TunnelError::BufferFull))) {
+                        self.multipath.path_failed(dst, key);
+                    }
+                    sent
+                }
+                None => {
+                    send_msg_internal(
+                        self.peers.as_ref(),
+                        &self.foreign_network_client,
+                        &self.relay_peer_map,
+                        Some(&self.traffic_metrics),
+                        packet,
+                        dst,
+                        p2p_only,
+                    )
+                    .await
+                }
+            };
+            match sent {
+                Ok(()) => {
+                    self.counters.self_tx_bytes.add(len);
+                    self.counters.self_tx_packets.inc();
+                }
+                Err(error) => result = Err(error),
+            }
+        }
+        result
     }
 
     fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
@@ -2670,6 +2900,14 @@ impl PeerOutboundPacketRouter {
 
         if msg.peer_manager_header().unwrap().packet_type == PacketType::Data as u8 {
             msg.flow_hash = crate::packet::flow::parse_flow_hash(&msg);
+            if self
+                .multipath_ready(dst_peer_id, packet_policy.p2p_only)
+                .await
+            {
+                return self
+                    .send_multipath(msg, dst_peer_id, packet_policy.p2p_only)
+                    .await;
+            }
         }
 
         self.counters
@@ -2870,6 +3108,19 @@ impl PeerOutboundPacketRouter {
             return Ok(());
         }
 
+        if let [dst] = dst_peers[..]
+            && dst != self.my_peer_id
+            && self.multipath_ready(dst, packet_policy.p2p_only).await
+        {
+            self.mark_recent_traffic_with_policy(dst, packet_policy);
+            self.check_p2p_only_before_send(dst, packet_policy)?;
+            let hdr = msg.mut_peer_manager_header().unwrap();
+            hdr.set_latency_first(packet_policy.latency_first)
+                .set_exit_node(is_exit_node);
+            hdr.to_peer_id.set(dst);
+            return self.send_multipath(msg, dst, packet_policy.p2p_only).await;
+        }
+
         self.counters
             .compress_tx_bytes_before
             .add(msg.buf_len() as u64);
@@ -2994,6 +3245,7 @@ pub(crate) struct PeerPacketRouter {
     is_credential_node: bool,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     stats_mgr: Arc<StatsManager>,
+    multipath: Arc<Multipath>,
     counters: PeerPacketRouterCounters,
 }
 
@@ -3017,6 +3269,7 @@ impl PeerPacketRouter {
         traffic_metrics: Arc<TrafficMetricRecorder>,
         stats_mgr: Arc<StatsManager>,
         network_name: String,
+        multipath: Arc<Multipath>,
         self_tx_packets: CounterHandle,
         self_tx_bytes: CounterHandle,
         compress_tx_bytes_before: CounterHandle,
@@ -3040,6 +3293,7 @@ impl PeerPacketRouter {
             is_credential_node,
             traffic_metrics,
             stats_mgr: stats_mgr.clone(),
+            multipath,
             counters: PeerPacketRouterCounters {
                 self_tx_packets,
                 self_tx_bytes,
@@ -3069,7 +3323,22 @@ impl PeerPacketRouter {
 
     pub async fn run(mut self) {
         tracing::trace!("start_peer_recv");
-        while let Ok(envelope) = recv_packet_envelope_from_chan(&mut self.packet_recv).await {
+        loop {
+            let deadline = self.multipath.next_deadline();
+            let envelope = tokio::select! {
+                envelope = recv_packet_envelope_from_chan(&mut self.packet_recv) => {
+                    match envelope {
+                        Ok(envelope) => envelope,
+                        Err(_) => break,
+                    }
+                }
+                _ = crate::foundation::time::sleep_until(
+                    deadline.unwrap_or_else(crate::foundation::time::Instant::now)
+                ), if deadline.is_some() => {
+                    self.poll_multipath().await;
+                    continue;
+                }
+            };
             let (ret, ingress) = envelope.into_parts();
             let disable_relay_data = self.context.disable_relay_data();
             let destination_is_attached = ret
@@ -3231,7 +3500,6 @@ impl PeerPacketRouter {
     }
 
     async fn handle_local_packet(&self, mut ret: ZCPacket) {
-        let buf_len = ret.buf_len();
         let header = ret.peer_manager_header().unwrap();
         let packet_type = header.packet_type;
         let from_peer_id = header.from_peer_id.get();
@@ -3261,6 +3529,67 @@ impl PeerPacketRouter {
             }
         }
 
+        if packet_type == PacketType::MultipathFeedback as u8 {
+            self.multipath.on_feedback(
+                from_peer_id,
+                ret.payload(),
+                crate::foundation::time::Instant::now(),
+            );
+            return;
+        }
+        if packet_type == PacketType::MultipathData as u8 {
+            let now = crate::foundation::time::Instant::now();
+            match self.multipath.on_data(from_peer_id, ret, now) {
+                Ok(packets) => {
+                    for packet in packets {
+                        self.deliver_local_packet(packet).await;
+                    }
+                    if let Some(frame) = self.multipath.take_feedback(from_peer_id, now) {
+                        self.send_multipath_feedback(from_peer_id, frame).await;
+                    }
+                }
+                Err(_) => tracing::debug!(?from_peer_id, "invalid multipath packet"),
+            }
+            return;
+        }
+        self.deliver_local_packet(ret).await;
+    }
+
+    /// Delivers ordered multipath packets whose wait is over, and sends due
+    /// feedback.
+    async fn poll_multipath(&self) {
+        let released = self.multipath.poll(crate::foundation::time::Instant::now());
+        for packet in released.packets {
+            self.deliver_local_packet(packet).await;
+        }
+        for (peer_id, frame) in released.feedback {
+            self.send_multipath_feedback(peer_id, frame).await;
+        }
+    }
+
+    async fn send_multipath_feedback(&self, dst: PeerId, frame: Vec<u8>) {
+        let packet = crate::peers::multipath::feedback_packet(self.my_peer_id, dst, &frame);
+        if let Err(error) = send_msg_internal(
+            self.peers.as_ref(),
+            &self.foreign_client,
+            &self.relay_peer_map,
+            None,
+            packet,
+            dst,
+            false,
+        )
+        .await
+        {
+            tracing::debug!(?error, ?dst, "failed to send multipath feedback");
+        }
+    }
+
+    /// The rest of local delivery for a decrypted packet.
+    async fn deliver_local_packet(&self, mut ret: ZCPacket) {
+        let buf_len = ret.buf_len();
+        let header = ret.peer_manager_header().unwrap();
+        let packet_type = header.packet_type;
+        let from_peer_id = header.from_peer_id.get();
         self.counters.self_rx_bytes.add(buf_len as u64);
         self.counters.self_rx_packets.inc();
         self.traffic_metrics
