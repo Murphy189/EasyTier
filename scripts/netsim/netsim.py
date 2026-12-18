@@ -794,6 +794,8 @@ def main():
     ap.add_argument("--group", default="")
     ap.add_argument("--only", default="")
     ap.add_argument("--configs", default="", help="run only these configs, comma separated")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="run each config this many times, to tell changes from noise")
     ap.add_argument("--list", action="store_true")
     ARGS = ap.parse_args()
     ARGS.bin = os.path.abspath(ARGS.bin)
@@ -811,15 +813,17 @@ def main():
         for label, flags in sc.configs:
             if ARGS.configs and label not in ARGS.configs.split(","):
                 continue
-            t0 = time.time()
-            print(f"== {sc.name} / {label}", flush=True)
-            r = run_config(sc, label, flags, ARGS.out)
-            r["elapsed_s"] = round(time.time() - t0, 1)
-            print(json.dumps(r), flush=True)
-            results.append(r)
-            with open(jsonl, "a") as f:
-                f.write(json.dumps(r) + "\n")
-            summarize(results, os.path.join(ARGS.out, "summary.md"))
+            for run in range(ARGS.repeat):
+                name = label if run == 0 else f"{label} #{run + 1}"
+                t0 = time.time()
+                print(f"== {sc.name} / {name}", flush=True)
+                r = run_config(sc, name, flags, ARGS.out)
+                r["elapsed_s"] = round(time.time() - t0, 1)
+                print(json.dumps(r), flush=True)
+                results.append(r)
+                with open(jsonl, "a") as f:
+                    f.write(json.dumps(r) + "\n")
+                summarize(results, os.path.join(ARGS.out, "summary.md"))
 
 
 if __name__ == "__main__":
