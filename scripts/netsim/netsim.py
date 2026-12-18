@@ -417,11 +417,19 @@ def failover(duration=24, cut_at=8):
             "series": series}
 
 
+def num(v):
+    """JSON carries 64-bit counters as strings."""
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
 def fec_summary(conns):
     best = None
     for c in conns:
         f = c.get("fec") or {}
-        if f.get("active") and (best is None or f.get("tx_sources", 0) > best.get("tx_sources", 0)):
+        if f.get("active") and (best is None or num(f.get("tx_sources")) > num(best.get("tx_sources"))):
             best = f
     if not best:
         return None
@@ -430,6 +438,39 @@ def fec_summary(conns):
             "pacing", "pacing_rate_bps", "bandwidth_estimate_bps", "rtt_us", "min_rtt_us",
             "pacing_congestion_events"]
     return {k: best.get(k) for k in keys if k in best}
+
+
+PUNCH_PATTERNS = {
+    "punch_start": "start hole punching",
+    "punch_found": "found peer to do hole punching",
+    "punch_ok": "hole punching transport admitted",
+    "punch_fail": "hole punching failed",
+}
+
+
+def node_diag(logdir, name):
+    """The NAT type the node detected and how its hole punching went."""
+    diag = {}
+    info = cli_json(name, "-o json node") or {}
+    stun = info.get("stun_info") or {}
+    diag["udp_nat"] = stun.get("udp_nat_type")
+    diag["tcp_nat"] = stun.get("tcp_nat_type")
+    diag["public_ip"] = stun.get("public_ip")
+    counts = {k: 0 for k in PUNCH_PATTERNS}
+    samples = []
+    for root, _, files in os.walk(os.path.join(logdir, name)):
+        for fname in files:
+            with open(os.path.join(root, fname), errors="replace") as f:
+                for line in f:
+                    for key, pat in PUNCH_PATTERNS.items():
+                        if pat in line:
+                            counts[key] += 1
+                            if key == "punch_fail" and len(samples) < 3:
+                                samples.append(line.strip()[-220:])
+    diag.update(counts)
+    if samples:
+        diag["fail_samples"] = samples
+    return diag
 
 
 def multipath_summary():
@@ -661,6 +702,7 @@ def run_config(sc, label, flags, outdir):
         res["final_conns"] = conn_summary(final)
         res["fec"] = fec_summary(final)
         res["paths"] = multipath_summary()
+        res["diag"] = {n: node_diag(logdir, n) for n in ("a", "b")}
     except Exception as e:
         res["error"] = f"{e}\n{traceback.format_exc()[-800:]}"
     finally:
@@ -723,6 +765,11 @@ def summarize(results, path):
                 extra.append(f"failover: {json.dumps(r['failover'])}")
             if r.get("relay_stats") is not None:
                 extra.append(f"relay: `{json.dumps(r['relay_stats'])[:600]}`")
+            for n, d in (r.get("diag") or {}).items():
+                fails = d.get("fail_samples")
+                extra.append(f"{n}: nat {d.get('udp_nat')}/{d.get('tcp_nat')} punch found {d.get('punch_found')}"
+                             f" start {d.get('punch_start')} ok {d.get('punch_ok')} fail {d.get('punch_fail')}"
+                             + (f" `{fails[0][-160:]}`" if fails else ""))
             if extra:
                 lines.append(f"- **{r['config']}**: " + " · ".join(extra))
         lines.append("")
