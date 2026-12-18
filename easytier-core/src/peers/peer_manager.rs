@@ -2841,7 +2841,30 @@ impl PeerOutboundPacketRouter {
                 Err(error) => result = Err(error),
             }
         }
+        self.send_multipath_probe(dst).await;
         result
+    }
+
+    /// Sends a probe to a path of `dst` that is due for one. Probes carry no
+    /// data, so a path that does not deliver loses nothing that matters.
+    async fn send_multipath_probe(&self, dst: PeerId) {
+        let now = crate::foundation::time::Instant::now();
+        let Some((key, mut packet)) = self.multipath.take_probe(self.my_peer_id, dst, now) else {
+            return;
+        };
+        if !self.is_secure_mode_enabled && self.encryptor.encrypt(&mut packet).is_err() {
+            return;
+        }
+        let len = packet.buf_len() as u64;
+        match self.send_on_path(key, packet, dst).await {
+            Ok(()) => {
+                self.traffic_metrics
+                    .record_tx_batch(dst, PacketType::MultipathData as u8, len, 1)
+                    .await;
+            }
+            Err(Error::Tunnel(TunnelError::BufferFull)) => {}
+            Err(_) => self.multipath.path_failed(dst, key),
+        }
     }
 
     fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
