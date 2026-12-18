@@ -630,3 +630,78 @@ fn a_paused_flow_ignores_queueing_that_a_transfer_left_in_the_round_trip() {
     now += Duration::from_millis(500);
     assert_eq!(dest.assign(84, Some(ping), false, now).unwrap().key, fast);
 }
+
+#[test]
+fn a_paused_flow_leaves_a_path_whose_round_trip_still_shows_a_drained_queue() {
+    use super::wire::PathFeedback;
+    use crate::peers::conn::fec::adaptive::{Report, Timing};
+
+    let slow = PathInfo {
+        key: PathKey::Gateway(10),
+        rtt_hint: Some(Duration::from_millis(120)),
+        label: "slow".into(),
+    };
+    let fast = PathInfo {
+        key: PathKey::Gateway(11),
+        rtt_hint: Some(Duration::from_millis(5)),
+        label: "fast".into(),
+    };
+    let mut now = Instant::now();
+    let mut dest = Destination::default();
+    dest.update_paths(vec![slow.clone()], now);
+    let mut sequence = 0;
+    let mut report = |dest: &mut Destination, entries: &[(u8, u64)], now: Instant| {
+        sequence += 1;
+        let entries: Vec<PathFeedback> = entries
+            .iter()
+            .map(|&(path_id, highest)| PathFeedback {
+                path_id,
+                report: Report {
+                    expected: 1,
+                    received: 1,
+                    ..Default::default()
+                },
+                timing: Timing {
+                    highest,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        dest.on_feedback(sequence, &entries, now);
+    };
+
+    // A transfer and a ping share the only path, and the transfer queues
+    // 1.5 s on it: its smoothed round trip grows past a second.
+    let bulk = crate::packet::FlowHash::from_raw(1000);
+    let ping = crate::packet::FlowHash::from_raw(7);
+    let mut sent = std::collections::VecDeque::new();
+    for packet in 0..8000u32 {
+        let assignment = dest.assign(1200, Some(bulk), false, now).unwrap();
+        sent.push_back((assignment.trailer.path_seq, now));
+        now += Duration::from_micros(500);
+        if packet % 100 == 99 {
+            while sent.get(1).is_some_and(|(_, at)| {
+                now.saturating_duration_since(*at) >= Duration::from_millis(1500)
+            }) {
+                sent.pop_front();
+            }
+            report(&mut dest, &[(1, u64::from(sent[0].0))], now);
+        }
+    }
+    assert_eq!(
+        dest.assign(84, Some(ping), false, now).unwrap().key,
+        slow.key
+    );
+
+    // The transfer ended and a fast path came up. The ping's next echo, a
+    // second later, takes it, though the slow path's smoothed round trip
+    // still shows the queue.
+    dest.update_paths(vec![slow.clone(), fast.clone()], now);
+    now += Duration::from_millis(500);
+    report(&mut dest, &[(1, u64::MAX), (2, u64::MAX)], now);
+    now += Duration::from_millis(500);
+    assert_eq!(
+        dest.assign(84, Some(ping), false, now).unwrap().key,
+        fast.key
+    );
+}
