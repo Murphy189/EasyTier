@@ -603,10 +603,11 @@ fn a_paused_flow_ignores_queueing_that_a_transfer_left_in_the_round_trip() {
     }
 
     // A transfer queues 300 ms along the fast path: each report names a
-    // packet sent that long before.
+    // packet sent that long before. It lasts longer than the rate
+    // controller keeps its lowest round trip.
     let bulk = crate::packet::FlowHash::from_raw(1000);
     let mut sent = std::collections::VecDeque::new();
-    for packet in 0..2000u32 {
+    for packet in 0..30_000u32 {
         let assignment = dest.assign(1200, Some(bulk), false, now).unwrap();
         assert_eq!(assignment.key, fast);
         sent.push_back((assignment.trailer.path_seq, now));
