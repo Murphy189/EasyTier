@@ -4815,6 +4815,13 @@ impl Route for PeerRoute {
         self.service_impl.route_table.get_peer_info(peer_id)
     }
 
+    async fn is_peer_connected_to(&self, peer_id: PeerId, other: PeerId) -> bool {
+        self.service_impl
+            .synced_route_info
+            .get_connected_peers::<Vec<PeerId>>(peer_id)
+            .is_some_and(|peers| peers.contains(&other))
+    }
+
     async fn get_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity> {
         self.service_impl.route_table.get_peer_identity(peer_id)
     }

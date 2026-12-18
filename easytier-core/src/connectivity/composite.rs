@@ -150,6 +150,17 @@ pub trait ConnectorRuntime: VirtualTcpSocketFactory + Send + Sync + 'static {
         ip: Ipv6Addr,
         context: SocketContext,
     ) -> Option<PreferredIpv6Source>;
+
+    /// The local network interfaces with their usable addresses, for
+    /// multipath over several interfaces. Runtimes that cannot tell
+    /// interfaces apart return none, and multipath then connects from the
+    /// interfaces the system routes through.
+    async fn collect_local_interfaces(
+        &self,
+        _context: &SocketContext,
+    ) -> Vec<crate::peers::multipath::links::LocalInterface> {
+        Vec::new()
+    }
 }
 
 /// Instance facts consumed by portable connector policy.
@@ -306,6 +317,12 @@ where
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool {
         self.environment.is_local_ip(ip)
+    }
+
+    async fn local_interfaces(&self) -> Vec<crate::peers::multipath::links::LocalInterface> {
+        self.sockets
+            .collect_local_interfaces(&self.environment.socket_context())
+            .await
     }
 
     async fn preferred_ipv6_source(

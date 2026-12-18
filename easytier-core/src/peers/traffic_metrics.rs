@@ -201,6 +201,7 @@ pub fn traffic_kind(packet_type: u8) -> TrafficKind {
         || packet_type == PacketType::QuicDst as u8
         || packet_type == PacketType::DataWithKcpSrcModified as u8
         || packet_type == PacketType::DataWithQuicSrcModified as u8
+        || packet_type == PacketType::MultipathData as u8
     {
         TrafficKind::Data
     } else {
@@ -384,6 +385,7 @@ mod tests {
             PacketType::QuicDst,
             PacketType::DataWithKcpSrcModified,
             PacketType::DataWithQuicSrcModified,
+            PacketType::MultipathData,
             PacketType::ForeignNetworkPacket,
         ] {
             assert!(is_relay_data_packet_type(packet_type as u8));
@@ -396,6 +398,7 @@ mod tests {
             PacketType::RpcResp,
             PacketType::RelayHandshake,
             PacketType::RelayHandshakeAck,
+            PacketType::MultipathFeedback,
         ] {
             assert!(!is_relay_data_packet_type(packet_type as u8));
         }

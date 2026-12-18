@@ -64,14 +64,31 @@ impl EpochKeySlot {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct ReplayWindow256 {
+/// Bits of sequence history kept per receive epoch. Multipath sends one
+/// session's packets over paths with different delays, so the window has to
+/// cover the reordering between the fastest and slowest path, not only the
+/// reordering inside one connection.
+const REPLAY_WINDOW_BITS: usize = 4096;
+const REPLAY_WINDOW_WORDS: usize = REPLAY_WINDOW_BITS / 64;
+
+#[derive(Debug, Clone, Copy)]
+struct ReplayWindow {
     max_seq: u64,
-    bitmap: [u8; 32],
+    bitmap: [u64; REPLAY_WINDOW_WORDS],
     valid: bool,
 }
 
-impl ReplayWindow256 {
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            max_seq: 0,
+            bitmap: [0; REPLAY_WINDOW_WORDS],
+            valid: false,
+        }
+    }
+}
+
+impl ReplayWindow {
     fn clear(&mut self) {
         self.max_seq = 0;
         self.bitmap.fill(0);
@@ -79,47 +96,40 @@ impl ReplayWindow256 {
     }
 
     fn test_bit(&self, idx: usize) -> bool {
-        let byte = idx / 8;
-        let bit = idx % 8;
-        (self.bitmap[byte] >> bit) & 1 == 1
+        (self.bitmap[idx / 64] >> (idx % 64)) & 1 == 1
     }
 
     fn set_bit(&mut self, idx: usize) {
-        let byte = idx / 8;
-        let bit = idx % 8;
-        self.bitmap[byte] |= 1u8 << bit;
+        self.bitmap[idx / 64] |= 1u64 << (idx % 64);
     }
 
     fn shift_right(&mut self, shift: usize) {
         if shift == 0 {
             return;
         }
-        let total_bits = 256usize;
-        if shift >= total_bits {
+        if shift >= REPLAY_WINDOW_BITS {
             self.bitmap.fill(0);
             return;
         }
 
-        let byte_shift = shift / 8;
-        let bit_shift = shift % 8;
-
-        if byte_shift > 0 {
-            for i in (0..self.bitmap.len()).rev() {
-                self.bitmap[i] = if i >= byte_shift {
-                    self.bitmap[i - byte_shift]
-                } else {
-                    0
-                };
-            }
-        }
-
-        if bit_shift > 0 {
-            let mut carry = 0u8;
-            for b in self.bitmap.iter_mut() {
-                let new_carry = *b >> (8 - bit_shift);
-                *b = (*b << bit_shift) | carry;
-                carry = new_carry;
-            }
+        let word_shift = shift / 64;
+        let bit_shift = shift % 64;
+        for i in (0..REPLAY_WINDOW_WORDS).rev() {
+            let high = if i >= word_shift {
+                self.bitmap[i - word_shift]
+            } else {
+                0
+            };
+            let low = if bit_shift > 0 && i > word_shift {
+                self.bitmap[i - word_shift - 1] >> (64 - bit_shift)
+            } else {
+                0
+            };
+            self.bitmap[i] = if bit_shift > 0 {
+                (high << bit_shift) | low
+            } else {
+                high
+            };
         }
     }
 
@@ -132,7 +142,7 @@ impl ReplayWindow256 {
         }
 
         if seq > self.max_seq {
-            let shift = (seq - self.max_seq) as usize;
+            let shift = usize::try_from(seq - self.max_seq).unwrap_or(usize::MAX);
             self.shift_right(shift);
             self.max_seq = seq;
             self.set_bit(0);
@@ -140,7 +150,7 @@ impl ReplayWindow256 {
         }
 
         let delta = (self.max_seq - seq) as usize;
-        if delta >= 256 {
+        if delta >= REPLAY_WINDOW_BITS {
             return false;
         }
         if self.test_bit(delta) {
@@ -156,14 +166,14 @@ impl ReplayWindow256 {
         }
 
         let delta = (self.max_seq - seq) as usize;
-        delta < 256 && !self.test_bit(delta)
+        delta < REPLAY_WINDOW_BITS && !self.test_bit(delta)
     }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct EpochRxSlot {
     epoch: u32,
-    window: ReplayWindow256,
+    window: ReplayWindow,
     last_rx_ms: u64,
     valid: bool,
 }
@@ -648,7 +658,7 @@ impl SecureDatagramSession {
             if !rx[dir_idx][0].valid {
                 rx[dir_idx][0] = EpochRxSlot {
                     epoch,
-                    window: ReplayWindow256::default(),
+                    window: ReplayWindow::default(),
                     last_rx_ms: now_ms,
                     valid: true,
                 };
@@ -676,7 +686,7 @@ impl SecureDatagramSession {
                     rx[dir_idx][1] = rx[dir_idx][0];
                     rx[dir_idx][0] = EpochRxSlot {
                         epoch,
-                        window: ReplayWindow256::default(),
+                        window: ReplayWindow::default(),
                         last_rx_ms: now_ms,
                         valid: true,
                     };
@@ -930,7 +940,7 @@ mod tests {
 
     #[test]
     fn replay_window_shift_preserves_bits() {
-        let mut w = ReplayWindow256::default();
+        let mut w = ReplayWindow::default();
         for i in 0..10u64 {
             assert!(w.accept(i), "seq {i} should be accepted");
         }
@@ -944,8 +954,38 @@ mod tests {
     }
 
     #[test]
+    fn replay_window_covers_multipath_reordering() {
+        let mut w = ReplayWindow::default();
+        // A fast path runs 3000 packets ahead of a slow one.
+        for i in (0..6000u64).step_by(2) {
+            assert!(w.accept(i));
+        }
+        for i in (1..6000u64)
+            .step_by(2)
+            .filter(|i| 5999 - i < REPLAY_WINDOW_BITS as u64)
+        {
+            assert!(w.accept(i), "late seq {i} inside the window");
+        }
+        for i in 5999 - REPLAY_WINDOW_BITS as u64 + 1..6000 {
+            assert!(!w.accept(i), "seq {i} is a replay");
+        }
+        let edge = 5998 - REPLAY_WINDOW_BITS as u64 + 1;
+        assert!(!w.can_accept(edge - 1), "older than the window");
+
+        // Shifts that are not word aligned keep earlier marks in place.
+        let mut w = ReplayWindow::default();
+        assert!(w.accept(100));
+        assert!(w.accept(100 + 70));
+        assert!(w.accept(100 + 70 + 131));
+        assert!(!w.can_accept(100));
+        assert!(!w.can_accept(170));
+        assert!(w.can_accept(101));
+        assert!(w.can_accept(300));
+    }
+
+    #[test]
     fn replay_window_out_of_order_within_window() {
-        let mut w = ReplayWindow256::default();
+        let mut w = ReplayWindow::default();
         for i in (0..=20u64).step_by(2) {
             assert!(w.accept(i), "seq {i} should be accepted");
         }

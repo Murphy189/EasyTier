@@ -4,10 +4,11 @@ use easytier_proto::{
     api::instance::{
         Connector, ConnectorManageRpc, ConnectorStatus, DumpRouteRequest, DumpRouteResponse,
         ForeignNetworkEntryPb, GetForeignNetworkSummaryRequest, GetForeignNetworkSummaryResponse,
-        ListConnectorRequest, ListConnectorResponse, ListForeignNetworkRequest,
-        ListForeignNetworkResponse, ListGlobalForeignNetworkRequest,
-        ListGlobalForeignNetworkResponse, ListPeerRequest, ListPeerResponse,
-        ListPublicIpv6InfoRequest, ListPublicIpv6InfoResponse, ListRouteRequest, ListRouteResponse,
+        GetMultipathStatsRequest, GetMultipathStatsResponse, ListConnectorRequest,
+        ListConnectorResponse, ListForeignNetworkRequest, ListForeignNetworkResponse,
+        ListGlobalForeignNetworkRequest, ListGlobalForeignNetworkResponse, ListPeerRequest,
+        ListPeerResponse, ListPublicIpv6InfoRequest, ListPublicIpv6InfoResponse, ListRouteRequest,
+        ListRouteResponse, MultipathDestinationStats, MultipathPathStats, MultipathSourceStats,
         NodeInfo, PeerInfo, PeerManageRpc, ShowNodeInfoRequest, ShowNodeInfoResponse,
         TrustedKeyInfoPb, TrustedKeySourcePb,
         list_global_foreign_network_response::OneForeignNetwork,
@@ -563,6 +564,56 @@ where
                     .foreign_network_route_summary()
                     .await,
             ),
+        })
+    }
+
+    async fn get_multipath_stats(
+        &self,
+        _: BaseController,
+        request: GetMultipathStatsRequest,
+    ) -> rpc_types::error::Result<GetMultipathStatsResponse> {
+        let stats = self
+            .instance(request.instance.as_ref())?
+            .peer_manager()
+            .multipath_stats();
+        Ok(GetMultipathStatsResponse {
+            destinations: stats
+                .destinations
+                .into_iter()
+                .map(|destination| MultipathDestinationStats {
+                    peer_id: destination.peer_id,
+                    paths: destination
+                        .paths
+                        .into_iter()
+                        .map(|path| MultipathPathStats {
+                            path_id: path.id.into(),
+                            label: path.label,
+                            relay: path.relay,
+                            bandwidth_bps: path.bandwidth_bps,
+                            rtt_us: path.rtt_us,
+                            sent_packets: path.sent_packets,
+                            sent_bytes: path.sent_bytes,
+                            probes: path.probes,
+                            alive: path.alive,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            sources: stats
+                .sources
+                .into_iter()
+                .map(|source| MultipathSourceStats {
+                    peer_id: source.peer_id,
+                    paths: source.paths.try_into().unwrap_or(u32::MAX),
+                    received_packets: source.received_packets,
+                    buffered: source.buffered.try_into().unwrap_or(u32::MAX),
+                    hold_us: source.hold_us,
+                    in_order: source.reorder.in_order,
+                    reordered: source.reorder.reordered,
+                    late: source.reorder.late,
+                    gaps_skipped: source.reorder.gaps_skipped,
+                })
+                .collect(),
         })
     }
 

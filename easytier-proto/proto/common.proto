@@ -97,6 +97,18 @@ message Flags {
   bool enable_udp_fec_adaptive = 53 [(easytier.flag) = { default: "false" }];
   // Pace UDP FEC connections at the rate the peer's reports show.
   bool enable_udp_pacing = 54 [(easytier.flag) = { default: "false" }];
+  // Multipath over IPv4 and IPv6: connect a multipath peer over both
+  // families, IPv4 by direct dial or hole punching, and spread data over them.
+  bool enable_multipath_ip = 55 [(easytier.flag) = { default: "false" }];
+  // Spread single packets over the paths and restore their order at the
+  // receiver, instead of keeping each flow on one path. Needs one of the
+  // other multipath switches.
+  bool multipath_packet_level = 56 [(easytier.flag) = { default: "false" }];
+  // Let paths through relay peers and public servers take part in multipath.
+  bool enable_multipath_relay = 57 [(easytier.flag) = { default: "false" }];
+  // Multipath over every network interface: connect a multipath peer from
+  // each local interface and spread data over the connections.
+  bool enable_multipath_multi_nic = 58 [(easytier.flag) = { default: "false" }];
 }
 
 
@@ -268,6 +280,8 @@ message PeerFeatureFlag {
   bool need_p2p = 9;
   bool disable_p2p = 10;
   bool ipv6_public_addr_provider = 11;
+  // Receives multipath data and reports per-path delivery.
+  bool multipath_v1 = 12;
 }
 
 enum SocketType {

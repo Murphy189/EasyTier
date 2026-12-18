@@ -90,6 +90,10 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.enable_udp_fec_quic = flags.enable_udp_fec_quic;
     result.enable_udp_fec_adaptive = flags.enable_udp_fec_adaptive;
     result.enable_udp_pacing = flags.enable_udp_pacing;
+    result.enable_multipath_ip = flags.enable_multipath_ip;
+    result.multipath_packet_level = flags.multipath_packet_level;
+    result.enable_multipath_relay = flags.enable_multipath_relay;
+    result.enable_multipath_multi_nic = flags.enable_multipath_multi_nic;
     result.disable_sym_hole_punching = flags.disable_sym_hole_punching;
     result.enable_magic_dns = flags.accept_dns;
     #[allow(deprecated)]
@@ -582,6 +586,10 @@ impl NetworkConfigExt for NetworkConfig {
             enable_udp_fec_quic: self.enable_udp_fec_quic,
             enable_udp_fec_adaptive: self.enable_udp_fec_adaptive,
             enable_udp_pacing: self.enable_udp_pacing,
+            enable_multipath_ip: self.enable_multipath_ip,
+            multipath_packet_level: self.multipath_packet_level,
+            enable_multipath_relay: self.enable_multipath_relay,
+            enable_multipath_multi_nic: self.enable_multipath_multi_nic,
             disable_sym_hole_punching: self.disable_sym_hole_punching,
             instance_recv_bps_limit: self.instance_recv_bps_limit,
             ..Default::default()
@@ -959,6 +967,67 @@ records = [
         NetworkConfig {
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn multipath_flags_preserve_presence_through_api_and_toml() {
+        let values = |config: &NetworkConfig| {
+            [
+                config.enable_multipath_ip,
+                config.multipath_packet_level,
+                config.enable_multipath_relay,
+                config.enable_multipath_multi_nic,
+            ]
+        };
+        for enabled in [
+            [None; 4],
+            [Some(false); 4],
+            [Some(true); 4],
+            [Some(true), None, None, None],
+            [None, Some(true), None, None],
+            [None, None, Some(true), None],
+            [None, None, None, Some(true)],
+            [Some(true), Some(false), Some(true), Some(false)],
+        ] {
+            let input = NetworkConfig {
+                enable_multipath_ip: enabled[0],
+                multipath_packet_level: enabled[1],
+                enable_multipath_relay: enabled[2],
+                enable_multipath_multi_nic: enabled[3],
+                ..standalone_config()
+            };
+            let config = input.gen_config().unwrap();
+            let patch = config.get_flags_patch();
+            assert_eq!(
+                [
+                    patch.enable_multipath_ip,
+                    patch.multipath_packet_level,
+                    patch.enable_multipath_relay,
+                    patch.enable_multipath_multi_nic,
+                ],
+                enabled
+            );
+            let flags = config.get_flags();
+            assert_eq!(
+                [
+                    flags.enable_multipath_ip,
+                    flags.multipath_packet_level,
+                    flags.enable_multipath_relay,
+                    flags.enable_multipath_multi_nic,
+                ],
+                enabled.map(|value| value.unwrap_or(false))
+            );
+            #[cfg(feature = "config-write")]
+            {
+                let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+                assert_eq!(
+                    values(&NetworkConfig::new_from_config(restored).unwrap()),
+                    enabled
+                );
+            }
+            let output = NetworkConfig::new_from_config(config).unwrap();
+            assert_eq!(values(&output), enabled);
         }
     }
 

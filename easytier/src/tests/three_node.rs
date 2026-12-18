@@ -5779,3 +5779,78 @@ pub async fn dhcpv6_three_node_connectivity(#[case] dhcp_ipv4: bool, #[case] sta
     }
     drop_insts(insts).await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+#[serial_test::serial]
+pub async fn multipath_spreads_data_over_direct_and_relay_paths(
+    #[values(false, true)] packet_level: bool,
+) {
+    let network = prepare_linux_namespaces();
+    let insts = init_three_node_ex(
+        &network,
+        "udp",
+        |cfg| {
+            let mut flags = cfg.get_flags();
+            flags.enable_multipath_ip = true;
+            flags.multipath_packet_level = packet_level;
+            flags.enable_multipath_relay = true;
+            cfg.set_flags(flags);
+            cfg
+        },
+        false,
+    )
+    .await;
+
+    // inst1 reaches inst3 directly and through inst2.
+    insts[2].add_connector_url(insts[0].ring_listener_url());
+    wait_route_cost(&insts[2], insts[0].peer_id(), 1, Duration::from_secs(5)).await;
+
+    let ns_a = network.namespace("net_a").to_owned();
+    let inst1_peer_id = insts[0].peer_id();
+    let inst3_peer_id = insts[2].peer_id();
+    let sender = insts[0].get_core_instance();
+    wait_for_condition(
+        || {
+            let ns_a = ns_a.clone();
+            let sender = sender.clone();
+            async move {
+                let _ = ping_test(&ns_a, "10.144.144.3", Some(1000)).await;
+                let stats = sender.peer_manager().multipath_stats();
+                println!("multipath stats: {stats:?}");
+                stats.destinations.iter().any(|destination| {
+                    destination.peer_id == inst3_peer_id
+                        && destination
+                            .paths
+                            .iter()
+                            .any(|path| path.relay && path.sent_packets > 0)
+                        && destination
+                            .paths
+                            .iter()
+                            .any(|path| !path.relay && path.sent_packets > 0)
+                })
+            }
+        },
+        Duration::from_secs(20),
+    )
+    .await;
+
+    for _ in 0..10 {
+        assert!(ping_test(&ns_a, "10.144.144.3", Some(1000)).await);
+    }
+    subnet_proxy_test_tcp(&network, "0.0.0.0", "10.144.144.3", Duration::from_secs(5)).await;
+
+    let received = insts[2]
+        .get_core_instance()
+        .peer_manager()
+        .multipath_stats()
+        .sources;
+    assert!(
+        received
+            .iter()
+            .any(|source| source.peer_id == inst1_peer_id && source.received_packets > 0),
+        "{received:?}"
+    );
+
+    drop_insts(insts).await;
+}

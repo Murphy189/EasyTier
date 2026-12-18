@@ -1,5 +1,5 @@
 use std::{
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
 
@@ -11,7 +11,7 @@ use crate::{
     foundation::task::ExternalTaskSignal,
     peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
     proto::{
-        common::NatType,
+        common::{NatType, PeerFeatureFlag},
         peer_rpc::{
             TcpHolePunchRpc, TcpHolePunchRpcClientFactory, UdpHolePunchRpc,
             UdpHolePunchRpcClientFactory,
@@ -27,6 +27,33 @@ use super::{
     udp::{UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate},
 };
 
+/// What hole punching still has to do for `peer_id`: whether it can skip
+/// the usual punch from the interface the system routes through, and the
+/// local IPv4 addresses of other interfaces to punch from.
+///
+/// Without multipath links planned for the peer, any direct connection
+/// makes punching pointless, as upstream. With them, punching serves each
+/// IPv4 link that no connection serves yet; hole punching only ever makes
+/// IPv4 connections.
+fn punch_plan(
+    core: &PeerManagerCore,
+    peer_id: PeerId,
+    feature_flag: Option<&PeerFeatureFlag>,
+) -> (bool, Vec<Ipv4Addr>) {
+    let Some(missing) = core.missing_multipath_links(peer_id, feature_flag) else {
+        return (core.get_peer_map().has_peer(peer_id), Vec::new());
+    };
+    let v4_links = missing.iter().filter(|link| link.wants_v4());
+    let unbound = v4_links.clone().any(|link| link.bind_v4.is_none());
+    let mut bound = Vec::new();
+    for ip in v4_links.filter_map(|link| link.bind_v4) {
+        if !bound.contains(&ip) {
+            bound.push(ip);
+        }
+    }
+    (!unbound, bound)
+}
+
 #[async_trait]
 impl UdpHolePunchPeerSource for PeerManagerCore {
     fn local_peer_id(&self) -> PeerId {
@@ -39,7 +66,6 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
 
     async fn candidates(&self) -> Vec<UdpPunchCandidate> {
         let now = Instant::now();
-        let peer_map = self.get_peer_map();
         self.list_route_snapshots()
             .await
             .into_iter()
@@ -52,11 +78,14 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                 let Ok(udp_nat_type) = crate::proto::common::NatType::try_from(udp_nat_type) else {
                     return None;
                 };
+                let (has_direct_connection, bound_ipv4s) =
+                    punch_plan(self, route.peer_id, route.feature_flag.as_ref());
                 Some(UdpPunchCandidate {
                     peer_id: route.peer_id,
                     udp_nat_type,
+                    has_direct_connection,
+                    bound_ipv4s,
                     feature_flag: route.feature_flag,
-                    has_direct_connection: peer_map.has_peer(route.peer_id),
                     has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
                 })
             })
@@ -140,11 +169,14 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
 
     async fn candidates(&self) -> Vec<TcpPunchCandidate> {
         let now = Instant::now();
-        let peer_map = self.get_peer_map();
         self.list_route_snapshots()
             .await
             .into_iter()
             .map(|route| TcpPunchCandidate {
+                // TCP hole punching stays on the interface the system routes
+                // through.
+                has_direct_connection: punch_plan(self, route.peer_id, route.feature_flag.as_ref())
+                    .0,
                 peer_id: route.peer_id,
                 tcp_nat_type: route
                     .stun_info
@@ -153,7 +185,6 @@ impl TcpHolePunchPeerSource for PeerManagerCore {
                     .and_then(|nat_type| NatType::try_from(nat_type).ok())
                     .unwrap_or(NatType::Unknown),
                 feature_flag: route.feature_flag,
-                has_direct_connection: peer_map.has_peer(route.peer_id),
                 has_recent_traffic: self.has_recent_traffic(route.peer_id, now),
             })
             .collect()

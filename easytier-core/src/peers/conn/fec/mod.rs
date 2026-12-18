@@ -1,10 +1,10 @@
 //! Connection-local UDP erasure recovery. Original data is delivered without
 //! waiting for a coding batch; repair packets cover a bounded sliding window.
 
-mod adaptive;
+pub(crate) mod adaptive;
 mod codec;
 mod io;
-mod pacing;
+pub(crate) mod pacing;
 mod send;
 mod wire;
 

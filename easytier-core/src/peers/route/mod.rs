@@ -185,6 +185,11 @@ pub trait Route {
 
     async fn get_peer_info(&self, peer_id: PeerId) -> Option<RoutePeerInfo>;
 
+    /// Whether `peer_id` reported a direct connection to `other`.
+    async fn is_peer_connected_to(&self, _peer_id: PeerId, _other: PeerId) -> bool {
+        false
+    }
+
     async fn get_peer_identity(&self, peer_id: PeerId) -> Option<RoutePeerIdentity>;
 
     async fn get_peer_info_last_update_time(&self) -> Instant;

@@ -24,6 +24,13 @@ pub struct FlowKey {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct FlowHash(NonZeroU64);
 
+#[cfg(test)]
+impl FlowHash {
+    pub(crate) fn from_raw(value: u64) -> Self {
+        Self(NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN))
+    }
+}
+
 impl From<FlowKey> for FlowHash {
     fn from(key: FlowKey) -> Self {
         static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);

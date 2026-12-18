@@ -53,12 +53,13 @@ pub async fn punch_cone_to_cone<R, S>(
     runtime: Arc<R>,
     signaling: Arc<S>,
     dst_peer_id: PeerId,
+    bind_v4: Option<Ipv4Addr>,
 ) -> UdpHolePunchClientResult<Option<UdpPunchSocket>>
 where
     R: UdpHolePunchRuntime,
     S: UdpHolePunchSignaling + 'static,
 {
-    tracing::info!(?dst_peer_id, "start hole punching");
+    tracing::info!(?dst_peer_id, ?bind_v4, "start hole punching");
     let tid = rand::random();
 
     let resp = signaling
@@ -88,11 +89,15 @@ where
 
     let local_socket = UdpHolePunchRuntime::bind_udp(
         runtime.as_ref(),
-        UdpBindOptions::hole_punch_control().with_context(
-            runtime
-                .socket_context()
-                .with_ip_version(crate::socket::IpVersion::V4),
-        ),
+        UdpBindOptions::hole_punch_control()
+            .with_context(
+                runtime
+                    .socket_context()
+                    .with_ip_version(crate::socket::IpVersion::V4),
+            )
+            // Bound to one interface's address, the socket gets that
+            // interface's NAT mapping from STUN below.
+            .with_local_addr(bind_v4.map(|ip| SocketAddr::new(ip.into(), 0))),
     )
     .await?;
     let resolved = runtime
@@ -834,7 +839,7 @@ mod tests {
         let runtime = Arc::new(MockRuntime::new());
         let signaling = Arc::new(RejectingSignaling);
 
-        let err = punch_cone_to_cone(runtime.clone(), signaling, 2)
+        let err = punch_cone_to_cone(runtime.clone(), signaling, 2, None)
             .await
             .unwrap_err();
 
@@ -883,7 +888,7 @@ mod tests {
             let signaling = Arc::new(signaling);
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
-                punch_cone_to_cone(runtime.clone(), signaling.clone(), 2),
+                punch_cone_to_cone(runtime.clone(), signaling.clone(), 2, None),
             )
             .await
             .unwrap()
@@ -921,7 +926,7 @@ mod tests {
         let runtime = Arc::new(runtime);
         let task_runtime = runtime.clone();
         let task = tokio::spawn(async move {
-            punch_cone_to_cone(task_runtime, Arc::new(RecordingSignaling::new(0)), 2).await
+            punch_cone_to_cone(task_runtime, Arc::new(RecordingSignaling::new(0)), 2, None).await
         });
         let socket = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             loop {

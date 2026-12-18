@@ -21,7 +21,7 @@ use crate::{
     common::{
         dns::RuntimeDnsResolver,
         netns::NetNS,
-        network::{collect_interfaces, collect_local_ip_addrs},
+        network::{collect_interfaces, collect_local_interfaces, collect_local_ip_addrs},
     },
     proto::peer_rpc::GetIpListResponse,
     socket::{
@@ -146,6 +146,13 @@ impl ConnectorRuntime for NativeHostRuntime {
 
     async fn collect_ip_addrs(&self, context: &SocketContext) -> GetIpListResponse {
         collect_local_ip_addrs(NetNS::from_socket_context(context)).await
+    }
+
+    async fn collect_local_interfaces(
+        &self,
+        context: &SocketContext,
+    ) -> Vec<easytier_core::peers::multipath::links::LocalInterface> {
+        collect_local_interfaces(NetNS::from_socket_context(context)).await
     }
 }
 
