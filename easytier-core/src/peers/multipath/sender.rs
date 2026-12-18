@@ -64,6 +64,11 @@ const SUSPECT_AFTER: Duration = Duration::from_secs(1);
 /// A measured rate stays usable for weighting this long after the reports
 /// that measured it stopped.
 const BANDWIDTH_MEMORY: Duration = Duration::from_secs(30);
+/// How long a path's lowest round trip is kept. The rate controller forgets
+/// its own sooner, so a transfer longer than that leaves it at the queued
+/// round trip; placing flows needs what the path gives once that queue is
+/// gone.
+const FLOOR_RTT_MEMORY: Duration = Duration::from_secs(60);
 /// Flow bindings: buckets, and how long an idle binding is kept.
 const FLOW_BUCKETS: u64 = 4096;
 const FLOW_IDLE: Duration = Duration::from_secs(120);
@@ -114,6 +119,8 @@ struct SendPath {
     history: SendHistory,
     controller: RateController,
     last_bandwidth: Option<(f64, Instant)>,
+    /// The lowest round trip lately, and when it was measured.
+    floor_rtt: Option<(Duration, Instant)>,
     /// When the path's virtual queue is empty.
     next_free: Instant,
     last_sent: Option<Instant>,
@@ -139,6 +146,7 @@ impl SendPath {
             history: SendHistory::default(),
             controller: RateController::default(),
             last_bandwidth: None,
+            floor_rtt: None,
             next_free: now,
             last_sent: None,
             last_feedback: None,
@@ -194,10 +202,21 @@ impl SendPath {
     /// The round trip without queueing: the lowest measured lately, or the
     /// hint, or the smoothed one.
     fn base_rtt(&self) -> Duration {
-        self.controller
-            .min_rtt()
+        self.floor_rtt
+            .map(|(floor, _)| floor)
             .or(self.info.rtt_hint)
             .unwrap_or_else(|| self.rtt())
+    }
+
+    fn note_floor_rtt(&mut self, now: Instant) {
+        let Some(min) = self.controller.min_rtt() else {
+            return;
+        };
+        if self.floor_rtt.is_none_or(|(floor, at)| {
+            min <= floor || now.saturating_duration_since(at) > FLOOR_RTT_MEMORY
+        }) {
+            self.floor_rtt = Some((min, now));
+        }
     }
 
     fn rtt(&self) -> Duration {
@@ -529,6 +548,7 @@ impl Destination {
             }
             path.controller
                 .on_report(sequence, &entry.report, &timing, sent_at, now);
+            path.note_floor_rtt(now);
             if let Some(bandwidth) = path.controller.bandwidth() {
                 path.last_bandwidth = Some((bandwidth, now));
             }
