@@ -2735,11 +2735,17 @@ impl PeerOutboundPacketRouter {
                 label: format!("relay {hostname} ({gateway})"),
             });
         }
-        if self.foreign_network_client.has_next_hop(dst) {
+        // A public server the destination is also a client of. The route
+        // knows the server's connections in this network, as it does when
+        // it picks the server as next hop.
+        for server in self.foreign_network_client.list_public_peers().await {
+            if server == dst || !self.route.is_peer_connected_to(server, dst).await {
+                continue;
+            }
             paths.push(PathInfo {
-                key: PathKey::Foreign,
+                key: PathKey::Foreign(server),
                 rtt_hint: None,
-                label: "public server".to_owned(),
+                label: format!("public server ({server})"),
             });
         }
         paths
@@ -2756,9 +2762,9 @@ impl PeerOutboundPacketRouter {
                     .send_msg_via_relay(msg, dst, RelayHop::Peer(gateway))
                     .await
             }
-            PathKey::Foreign => {
+            PathKey::Foreign(server) => {
                 self.relay_peer_map
-                    .send_msg_via_relay(msg, dst, RelayHop::Foreign)
+                    .send_msg_via_relay(msg, dst, RelayHop::Foreign(server))
                     .await
             }
         }

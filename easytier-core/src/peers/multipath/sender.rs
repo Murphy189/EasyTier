@@ -64,8 +64,9 @@ pub(crate) enum PathKey {
     Conn(PeerConnId),
     /// Through a directly connected peer that forwards to the destination.
     Gateway(PeerId),
-    /// Through the public server this node joined as a foreign client.
-    Foreign,
+    /// Through a public server this node joined as a foreign client, which
+    /// forwards to the destination.
+    Foreign(PeerId),
 }
 
 impl PathKey {

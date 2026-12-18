@@ -94,8 +94,8 @@ pub(crate) enum RelayHop {
     /// A directly connected peer of this network that forwards to the
     /// destination.
     Peer(PeerId),
-    /// The public server this node joined as a foreign client.
-    Foreign,
+    /// A public server this node joined as a foreign client, by its peer id.
+    Foreign(PeerId),
 }
 
 pub struct PeerMapRelayRouteTransport {
@@ -139,8 +139,10 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
     ) -> Result<(), Error> {
         match relay {
             RelayHop::Peer(gateway) => self.peer_map.send_msg_directly(msg, gateway).await,
-            RelayHop::Foreign => match &self.foreign_network_client {
-                Some(client) => client.send_msg(msg, dst_peer_id).await,
+            // The packet keeps its destination; the server forwards it, as
+            // it does when the route picks the server as next hop.
+            RelayHop::Foreign(server) => match &self.foreign_network_client {
+                Some(client) => client.send_msg(msg, server).await,
                 None => Err(Error::RouteError(Some(
                     "no foreign network client".to_owned(),
                 ))),
