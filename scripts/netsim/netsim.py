@@ -348,10 +348,12 @@ def wait_direct(expect, timeout):
 
 
 def ping(count=30, interval=0.2):
-    out = nsx("a", f"ping -c {count} -i {interval} -q {VIP['b']}", capture=True, check=False,
+    out = nsx("a", f"ping -c {count} -i {interval} {VIP['b']}", capture=True, check=False,
               timeout=count * interval + 15)
-    res = {}
+    res = {"rtts": []}
     for line in out.splitlines():
+        if "time=" in line:
+            res["rtts"].append(float(line.split("time=")[1].split()[0]))
         if "packet loss" in line:
             res["loss_pct"] = float(line.split("%")[0].split()[-1])
         if "min/avg/max" in line:
@@ -736,8 +738,9 @@ def fmt(v, key=None):
         if key == "ping":
             return f"{v.get('rtt_avg_ms', '-')} / {v.get('loss_pct', '-')}%"
         if key == "ping_idle":
-            # The maximum shows a single echo sent on a slower path.
-            return f"{v.get('rtt_avg_ms', '-')} (max {v.get('rtt_max_ms', '-')}) / {v.get('loss_pct', '-')}%"
+            # Every echo, in order: shows which ones took a slower path.
+            rtts = " ".join(f"{r:.0f}" for r in v.get("rtts", []))
+            return f"{v.get('rtt_avg_ms', '-')} [{rtts}] / {v.get('loss_pct', '-')}%"
     return str(v)
 
 
