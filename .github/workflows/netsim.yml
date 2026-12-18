@@ -12,8 +12,11 @@ on:
       only:
         description: 'Run only these scenarios (comma separated, optional)'
         default: ''
+      configs:
+        description: 'Run only these configs, such as baseline (comma separated, optional)'
+        default: ''
   push:
-    branches: [ "dist" ]
+    branches: [ "dist", "netsim-*" ]
     paths:
       - "scripts/netsim/**"
       - ".github/workflows/netsim.yml"
@@ -85,12 +88,15 @@ jobs:
         env:
           GROUPS_INPUT: ${{ github.event.inputs.groups || 'multipath,punch,fec,combo' }}
           ONLY_INPUT: ${{ github.event.inputs.only || '' }}
+          # A netsim-upstream branch carries unmodified upstream code, which
+          # knows none of the new switches: only its baselines can run.
+          CONFIGS_INPUT: ${{ github.event.inputs.configs || (github.ref_name == 'netsim-upstream' && 'baseline') || '' }}
         run: |
           if [[ ",$GROUPS_INPUT," != *",${{ matrix.group }},"* ]]; then
             echo "group skipped" > summary.md; exit 0
           fi
           sudo python3 scripts/netsim/netsim.py --bin bin --out netsim-out \
-            --group ${{ matrix.group }} --only "$ONLY_INPUT"
+            --group ${{ matrix.group }} --only "$ONLY_INPUT" --configs "$CONFIGS_INPUT"
 
       - name: Summary
         if: always()

@@ -257,6 +257,7 @@ FEC = ["--enable-udp-fec"]
 FEC_A = FEC + ["--enable-udp-fec-adaptive"]
 FEC_AP = FEC_A + ["--enable-udp-pacing"]
 ALL = MP_IP + MP_NIC + MP_RELAY + FEC_AP
+ALL_NO_PACING = MP_IP + MP_NIC + MP_RELAY + FEC_A
 
 
 def bin_path(name):
@@ -591,13 +592,14 @@ def scenarios():
         S.append(Scenario(
             name, "punch", desc + "; IPv4 only, 50 Mbit/s 10 ms",
             single(nats[0], nats[1], up_a=link(50, 10), up_b=link(50, 10), v6=False),
-            [("baseline", []), ("all-features", ALL)],
+            [("baseline", []), ("all-features", ALL), ("all-no-pacing", ALL_NO_PACING)],
             ["ping", "tcp8"], expect_direct=0 if nats == ("sym", "sym") else 1, direct_timeout=90))
     S.append(Scenario(
         "punch_dual_nat", "punch",
         "A has two uplinks behind separate cone NATs, B behind a cone NAT",
         dual("cone", "cone", "cone", a1=link(30, 10), a2=link(30, 10)),
-        [("baseline", []), ("multi-nic", MP_NIC), ("all-features", ALL)],
+        [("baseline", []), ("multi-nic", MP_NIC), ("all-features", ALL),
+         ("all-no-pacing", ALL_NO_PACING)],
         ["ping", "tcp8"], expect_direct=2, direct_timeout=120))
     S.append(Scenario(
         "punch_dual_nat_mixed", "punch",
@@ -784,6 +786,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--group", default="")
     ap.add_argument("--only", default="")
+    ap.add_argument("--configs", default="", help="run only these configs, comma separated")
     ap.add_argument("--list", action="store_true")
     ARGS = ap.parse_args()
     ARGS.bin = os.path.abspath(ARGS.bin)
@@ -799,6 +802,8 @@ def main():
     jsonl = os.path.join(ARGS.out, "results.jsonl")
     for sc in selected:
         for label, flags in sc.configs:
+            if ARGS.configs and label not in ARGS.configs.split(","):
+                continue
             t0 = time.time()
             print(f"== {sc.name} / {label}", flush=True)
             r = run_config(sc, label, flags, ARGS.out)
