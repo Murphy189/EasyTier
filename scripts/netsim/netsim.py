@@ -733,8 +733,11 @@ def fmt(v, key=None):
             return f"{v['mbps']}"
         if key == "udp":
             return f"{v['mbps']} / {v['loss_pct']}%"
-        if key in ("ping", "ping_idle"):
+        if key == "ping":
             return f"{v.get('rtt_avg_ms', '-')} / {v.get('loss_pct', '-')}%"
+        if key == "ping_idle":
+            # The maximum shows a single echo sent on a slower path.
+            return f"{v.get('rtt_avg_ms', '-')} (max {v.get('rtt_max_ms', '-')}) / {v.get('loss_pct', '-')}%"
     return str(v)
 
 
