@@ -134,7 +134,7 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
     async fn send_msg_via_relay(
         &self,
         msg: ZCPacket,
-        dst_peer_id: PeerId,
+        _dst_peer_id: PeerId,
         relay: RelayHop,
     ) -> Result<(), Error> {
         match relay {
