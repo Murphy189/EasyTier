@@ -700,6 +700,10 @@ def run_config(sc, label, flags, outdir):
                 res["failover"] = failover()
             elif test == "relay_stats":
                 res["relay_stats"] = cli_json("srv", "-o json relay-traffic list --all")
+        if "ping" in sc.tests:
+            # Sparse traffic after the transfers, when the paths are idle:
+            # one ping a second, as in interactive use.
+            res["ping_idle"] = ping(count=20, interval=1)
         final = direct_conns("a", "node-b")
         res["final_conns"] = conn_summary(final)
         res["fec"] = fec_summary(final)
@@ -729,7 +733,7 @@ def fmt(v, key=None):
             return f"{v['mbps']}"
         if key == "udp":
             return f"{v['mbps']} / {v['loss_pct']}%"
-        if key == "ping":
+        if key in ("ping", "ping_idle"):
             return f"{v.get('rtt_avg_ms', '-')} / {v.get('loss_pct', '-')}%"
     return str(v)
 
@@ -742,7 +746,7 @@ def summarize(results, path):
     descs = {s.name: s.desc for s in scenarios()}
     for name, rows in by_sc.items():
         lines += [f"## {name}", "", descs.get(name, ""), ""]
-        cols = ["config", "direct_s", "direct_conns", "ping", "tcp1", "tcp4", "tcp8", "tcp8_long", "udp"]
+        cols = ["config", "direct_s", "direct_conns", "ping", "ping_idle", "tcp1", "tcp4", "tcp8", "tcp8_long", "udp"]
         cols = [c for c in cols if any(c in r for r in rows)]
         lines.append("| " + " | ".join(cols) + " |")
         lines.append("|" + "---|" * len(cols))
