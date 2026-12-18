@@ -191,6 +191,15 @@ impl SendPath {
         self.controller.pacing_rate(now).is_some()
     }
 
+    /// The round trip without queueing: the lowest measured lately, or the
+    /// hint, or the smoothed one.
+    fn base_rtt(&self) -> Duration {
+        self.controller
+            .min_rtt()
+            .or(self.info.rtt_hint)
+            .unwrap_or_else(|| self.rtt())
+    }
+
     fn rtt(&self) -> Duration {
         self.controller
             .rtt()
@@ -360,7 +369,7 @@ impl Destination {
             candidates = (0..self.paths.len()).collect();
         }
         if ordered {
-            let index = self.earliest_arrival(&candidates, len, now);
+            let index = self.earliest_arrival(&candidates, len, false, now);
             Some(self.send_on(index, len, true, false, now))
         } else {
             let index = self.flow_path(&candidates, flow, len, now);
@@ -368,15 +377,27 @@ impl Destination {
         }
     }
 
-    fn earliest_arrival(&mut self, candidates: &[usize], len: usize, now: Instant) -> usize {
+    /// The path where a packet of `len` bytes would arrive first. With
+    /// `base`, a path's delay is its round trip without queueing: the
+    /// virtual queue stands for this end's own traffic, and a queue that
+    /// traffic built along the path drains once it stops, long before the
+    /// smoothed round trip shows it.
+    fn earliest_arrival(
+        &mut self,
+        candidates: &[usize],
+        len: usize,
+        base: bool,
+        now: Instant,
+    ) -> usize {
         let mut best = (candidates[0], Duration::MAX);
         for &index in candidates {
             let path = &mut self.paths[index];
             let rate = path.rate(now);
             let start = path.next_free.max(now);
+            let rtt = if base { path.base_rtt() } else { path.rtt() };
             let arrival = start.saturating_duration_since(now)
                 + Duration::from_secs_f64(len as f64 / rate)
-                + path.rtt() / 2;
+                + rtt / 2;
             if arrival < best.1 {
                 best = (index, arrival);
             }
@@ -424,8 +445,9 @@ impl Destination {
         if paused {
             // A flow that sent before: its next packets likely look like its
             // last ones, so it goes where this one arrives first, which is
-            // what the paths' queues show now, not their average load.
-            let index = self.earliest_arrival(candidates, len, now);
+            // what the paths' queues and delays show now, not their average
+            // load.
+            let index = self.earliest_arrival(candidates, len, true, now);
             if let Some(bucket) = bucket {
                 self.flows.insert(bucket, (self.paths[index].id, now));
             }
