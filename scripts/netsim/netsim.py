@@ -476,6 +476,17 @@ def node_diag(logdir, name):
     return diag
 
 
+def path_counters(node):
+    """Per path of `node`: packets sent other than probes, and round trip."""
+    j = cli_json(node, "-o json peer multipath")
+    out = {}
+    for d in (((j or {}).get("stats") or j or {}).get("destinations")) or []:
+        for p in d.get("paths", []):
+            out[p.get("label")] = (int(p.get("sent_packets", 0)) - int(p.get("probes", 0)),
+                                   round(int(p.get("rtt_us", 0)) / 1000))
+    return out
+
+
 def multipath_summary():
     j = cli_json("a", "-o json peer multipath")
     if not j:
@@ -705,7 +716,15 @@ def run_config(sc, label, flags, outdir):
         if "ping" in sc.tests:
             # Sparse traffic after the transfers, when the paths are idle:
             # one ping a second, as in interactive use.
+            before = {n: path_counters(n) for n in ("a", "b")}
             res["ping_idle"] = ping(count=20, interval=1)
+            # Which paths each side sent the echoes on, with each path's
+            # round trip as the sender saw it when they started.
+            res["idle_paths"] = {
+                n: {label: f"{sent - before[n].get(label, (0, 0))[0]}p@{before[n].get(label, (0, rtt))[1]}ms"
+                    for label, (sent, rtt) in path_counters(n).items()
+                    if sent - before[n].get(label, (0, 0))[0] > 0}
+                for n in ("a", "b")}
         final = direct_conns("a", "node-b")
         res["final_conns"] = conn_summary(final)
         res["fec"] = fec_summary(final)
@@ -767,6 +786,8 @@ def summarize(results, path):
                 extra.append(f"PANIC in {r['panics']}")
             if r.get("final_conns"):
                 extra.append(f"conns: {r['final_conns']}")
+            if r.get("idle_paths"):
+                extra.append(f"idle echoes by path: {json.dumps(r['idle_paths'])}")
             if r.get("paths"):
                 extra.append("paths: " + "; ".join(
                     f"{p['via']} {p['mbps']}Mb/s rtt {p['rtt_ms']} sent {p['sent_mb']}MB" for p in r["paths"]))
