@@ -468,20 +468,20 @@ pub(crate) async fn collect_local_ip_addrs(net_ns: NetNS) -> GetIpListResponse {
 
 /// The physical interfaces with the addresses usable to reach peers, and
 /// which of them the system routes IPv4 and IPv6 traffic through.
+#[cfg(target_os = "linux")]
 pub(crate) async fn collect_local_interfaces(net_ns: NetNS) -> Vec<LocalInterface> {
-    #[cfg(target_os = "linux")]
-    {
-        return run_in_namespace(net_ns, || async {
-            collect_local_interfaces_in_current_namespace().await
-        })
-        .await;
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _g = net_ns.guard();
+    run_in_namespace(net_ns, || async {
         collect_local_interfaces_in_current_namespace().await
-    }
+    })
+    .await
+}
+
+/// The physical interfaces with the addresses usable to reach peers, and
+/// which of them the system routes IPv4 and IPv6 traffic through.
+#[cfg(not(target_os = "linux"))]
+pub(crate) async fn collect_local_interfaces(net_ns: NetNS) -> Vec<LocalInterface> {
+    let _g = net_ns.guard();
+    collect_local_interfaces_in_current_namespace().await
 }
 
 async fn collect_local_interfaces_in_current_namespace() -> Vec<LocalInterface> {
