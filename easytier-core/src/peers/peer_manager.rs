@@ -2801,7 +2801,7 @@ impl PeerOutboundPacketRouter {
             .with_context(|| "compress failed")?;
 
         let mut result = Ok(());
-        for (index, mut packet) in msg.into_batch().into_iter().enumerate() {
+        for (index, mut packet) in msg.into_batch().enumerate() {
             let now = crate::foundation::time::Instant::now();
             let flow = flows.get(index).copied().flatten();
             let key = self.multipath.prepare(dst, &mut packet, flow, now);
