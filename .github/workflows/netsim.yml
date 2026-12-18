@@ -87,7 +87,7 @@ jobs:
       - name: Simulate
         env:
           GROUPS_INPUT: ${{ github.event.inputs.groups || 'multipath,punch,fec,combo' }}
-          ONLY_INPUT: ${{ github.event.inputs.only || '' }}
+          ONLY_INPUT: ${{ github.event.inputs.only || (github.ref_name == 'netsim-latency' && 'mp_mismatched') || '' }}
           # A netsim-upstream branch carries unmodified upstream code, which
           # knows none of the new switches: only its baselines can run.
           CONFIGS_INPUT: ${{ github.event.inputs.configs || (github.ref_name == 'netsim-upstream' && 'baseline') || '' }}
@@ -97,7 +97,7 @@ jobs:
           fi
           sudo python3 scripts/netsim/netsim.py --bin bin --out netsim-out \
             --group ${{ matrix.group }} --only "$ONLY_INPUT" --configs "$CONFIGS_INPUT" \
-            --repeat ${{ matrix.group == 'multipath' && 2 || 1 }}
+            --repeat ${{ matrix.group == 'multipath' && (github.ref_name == 'netsim-latency' && 4 || 2) || 1 }}
 
       - name: Summary
         if: always()
