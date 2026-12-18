@@ -12,8 +12,10 @@
 //! a policer passes exactly its rate whatever is sent to it, while random
 //! loss says nothing about the available rate. The controller periodically
 //! sends a little faster to find out whether more is available, and slower to
-//! drain any queue that probing built. Loss only counts as a limit when it
-//! rises above the loss of ordinary sending while probing, and delay only
+//! drain any queue that probing built. Loss only counts as a limit when the
+//! delivery rate stopped growing as well: while starting, when the rate
+//! stays flat, and while probing, when the loss rises above the loss of
+//! ordinary sending and the extra rate did not arrive. Delay counts only
 //! when the round-trip time grows while this end is sending at its rate.
 
 use std::collections::VecDeque;
@@ -23,7 +25,7 @@ use crate::foundation::time::{Duration, Instant};
 use super::adaptive::{Report, Timing};
 
 /// The lowest pacing rate, in bytes per second (256 kbit/s).
-pub(super) const MIN_RATE: f64 = 32_000.0;
+pub(crate) const MIN_RATE: f64 = 32_000.0;
 /// Delivery-rate samples kept for the estimate: about two seconds of reports.
 const BANDWIDTH_SAMPLES: usize = 10;
 /// Samples older than this no longer count, even if nothing replaced them.
@@ -43,13 +45,17 @@ const CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 /// The start ends when the estimate grew by less than this for three reports.
 const STARTUP_GROWTH: f64 = 1.25;
 const STARTUP_FLAT_REPORTS: u32 = 3;
-/// Loss above this while starting means the start overshot.
+/// Loss above this while starting, with the delivery rate no longer
+/// growing, means the start overshot.
 const STARTUP_LOSS: f64 = 0.05;
 /// Probing hit a limit when its loss exceeds ordinary loss by this much.
 const PROBE_LOSS_MARGIN: f64 = 0.02;
 /// A probe whose delivery exceeds the estimate by this much starts a new
 /// search: the estimate was limited by demand, not by the path.
 const PROBE_GROWTH: f64 = 1.2;
+/// A probe that delivered at least this much more than the estimate got its
+/// extra rate through, whatever its loss.
+const PROBE_DELIVERED: f64 = 1.1;
 /// Queueing delay that counts as a standing queue: a quarter of the lowest
 /// round-trip time, and at least this much.
 const MIN_QUEUE_DELAY: Duration = Duration::from_millis(5);
@@ -62,7 +68,7 @@ enum Mode {
 }
 
 /// Estimates the path's rate from the peer's reports.
-pub(super) struct RateController {
+pub(crate) struct RateController {
     mode: Mode,
     samples: VecDeque<(Instant, f64)>,
     min_rtt: Option<(Duration, Instant)>,
@@ -160,12 +166,16 @@ impl RateController {
         match self.mode {
             Mode::Startup { best, flat } => {
                 let bandwidth = self.bandwidth().unwrap_or(0.0);
-                let (best, flat) = if bandwidth >= best * STARTUP_GROWTH {
+                let growing = bandwidth >= best * STARTUP_GROWTH;
+                let (best, flat) = if growing {
                     (bandwidth, 0)
                 } else {
                     (best, flat + 1)
                 };
-                let overshoot = limited && loss > STARTUP_LOSS || self.high_delay_reports >= 2;
+                // Random loss does not stop the delivery rate from growing;
+                // a policer does.
+                let overshoot =
+                    limited && !growing && loss > STARTUP_LOSS || self.high_delay_reports >= 2;
                 if overshoot {
                     self.congestion(sample);
                 }
@@ -179,7 +189,14 @@ impl RateController {
             Mode::Cruise { phase } => {
                 if CYCLE[phase] > 1.0 {
                     let ordinary = self.cruise_loss.unwrap_or(0.0);
-                    if limited && loss > ordinary + PROBE_LOSS_MARGIN.max(ordinary / 2.0) {
+                    let delivered = match (sample, before) {
+                        (Some(sample), Some(before)) => sample >= before * PROBE_DELIVERED,
+                        _ => false,
+                    };
+                    if limited
+                        && !delivered
+                        && loss > ordinary + PROBE_LOSS_MARGIN.max(ordinary / 2.0)
+                    {
                         // The extra rate did not get through.
                         self.congestion(sample);
                     } else if limited
@@ -288,7 +305,7 @@ impl RateController {
 
 /// When recent sources were sent, to time the reports that name them.
 #[derive(Default)]
-pub(super) struct SendHistory {
+pub(crate) struct SendHistory {
     sent: VecDeque<(u64, Instant)>,
 }
 
@@ -461,6 +478,24 @@ mod tests {
         run(&mut controller, now, 1..80, path);
         let bandwidth = controller.bandwidth().unwrap();
         assert!(bandwidth >= 9e6, "{bandwidth}");
+    }
+
+    #[test]
+    fn heavy_random_loss_does_not_stop_the_start() {
+        // A 10 MB/s path that loses 8% of everything at any rate, with loss
+        // that varies from report to report around that.
+        let lost = std::cell::Cell::new(0u32);
+        let path = |rate: Option<f64>| {
+            let sent = rate.unwrap_or(1e9).min(10e6);
+            lost.set((lost.get() + 37) % 120);
+            (sent * 0.92, 20 + lost.get())
+        };
+        let now = Instant::now();
+        let mut controller = RateController::default();
+        controller.on_report(0, &report(1000, 80), &timing(1e5), None, now);
+        run(&mut controller, now, 1..80, path);
+        let bandwidth = controller.bandwidth().unwrap();
+        assert!(bandwidth >= 8.5e6, "{bandwidth}");
     }
 
     #[test]
