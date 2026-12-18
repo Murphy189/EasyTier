@@ -142,13 +142,8 @@ The Module owns a bounded sliding coding window, batch deadlines, incremental
 decoding and delivery deduplication. Independent FEC frames share the byte-8
 discriminator position with ordinary peer packets; ordinary packet types
 must stay below 64. UDP sessions remain ordinary transports.
-With `enable_udp_fec_adaptive`, each receiver reports its measured short-run
-loss and each sender sizes its repair rate from those reports; long loss runs
-are treated as congestion and do not raise it. With `enable_udp_pacing`, the
-reports also carry delivery timing, and each sender paces its packets at the
-delivery rate it estimates from them, probing periodically for more. The
-Implementation neither interprets inner traffic nor introduces an independent
-security protocol. See
+The Implementation neither interprets inner traffic nor introduces feedback,
+congestion actions or an independent security protocol. See
 [the wire and lifecycle contract](docs/udp-fec-design.md).
 Performance validation separates erasure recovery from congestion: the
 2026-10-29 diagnosis traced TCP variance to pre-rate bursts overflowing a
@@ -158,6 +153,18 @@ Follow-up TUN/UDP accounting found the largest burst already present at TUN;
 the sender path spread it out. This does not isolate receiver recovery or
 ACK feedback, and does not justify changing the coding or repair trigger.
 See the performance evidence and comparison rules in the same design document.
+
+## UDP FEC adaptive repair rate and pacing
+
+Two opt-in extensions of UDP FEC, each negotiated like FEC itself and active
+only on connections with FEC. With `enable_udp_fec_adaptive`, each receiver
+reports its measured short-run loss in feedback frames and each sender sizes
+its repair rate from those reports; long loss runs are treated as congestion
+and do not raise it. With `enable_udp_pacing`, the reports also carry
+delivery timing, and each sender paces its packets at the delivery rate it
+estimates from them, probing periodically for more. Without either, a
+connection behaves exactly as basic FEC. See
+[the extension's design](docs/udp-fec-adaptive-rate.md).
 
 ## Web configuration consumers
 
