@@ -221,15 +221,18 @@ core_clap:
   enable_udp_pacing:
     en: "on UDP connections with forward error correction, estimate the available bandwidth from the peer's reports and space packets at that rate instead of sending in bursts; takes effect when both peers support it and either enables it"
     zh-CN: "在启用前向纠错的 UDP 连接上，根据对端回报估算可用带宽，按该速率平滑发送数据包而不是突发发送；双方都支持且任一端开启时生效"
-  enable_multipath:
-    en: "send data to a peer over all of its paths at once (each direct connection, and relay paths with --enable-multipath-relay), in proportion to the bandwidth measured on each; every flow stays on one path, so this speeds up many parallel transfers; the peer must support multipath"
-    zh-CN: "同时通过到对端的所有路径发送数据（每条直连，以及开启 --enable-multipath-relay 后的中继路径），按各路径测得的带宽分配；每个流固定在一条路径上，适合加速多个并行传输；需要对端支持多路径"
+  enable_multipath_ip:
+    en: "multipath over IPv4 and IPv6: connect a peer over both families at once, IPv4 by direct dial or NAT hole punching and IPv6 by direct dial in either direction, and send data over all of these paths in proportion to the bandwidth measured on each; with --enable-multipath-multi-nic this happens on every network interface, otherwise on the default one; every flow stays on one path unless --multipath-packet-level is set; the peer must support multipath"
+    zh-CN: "IPv4/IPv6 多路径：同时通过 IPv4 和 IPv6 连接对端（IPv4 通过直连或 NAT 打洞，IPv6 通过任一方向的直连），按各路径测得的带宽在这些路径上分配数据；配合 --enable-multipath-multi-nic 时在每张网卡上都这样做，否则只在默认网卡上；除非开启 --multipath-packet-level，每个流固定在一条路径上；需要对端支持多路径"
   multipath_packet_level:
-    en: "spread single packets over all paths to a peer and restore their order at the peer, so even a single transfer can use the combined bandwidth; adds some delay while packets wait for their order; implies --enable-multipath"
-    zh-CN: "把单个数据包分散到到对端的所有路径上，并在对端按原顺序重排，使单个传输也能叠加多条路径的带宽；等待重排会增加一些延迟；隐含开启 --enable-multipath"
+    en: "spread single packets over all paths to a peer and restore their order at the peer, so even a single transfer can use the combined bandwidth; adds some delay while packets wait for their order; only takes effect with another multipath switch"
+    zh-CN: "把单个数据包分散到到对端的所有路径上，并在对端按原顺序重排，使单个传输也能叠加多条路径的带宽；等待重排会增加一些延迟；需要同时开启其他多路径开关才生效"
   enable_multipath_relay:
     en: "let paths through relay peers and public servers take part in multipath while a direct connection exists; uses the relays' bandwidth"
     zh-CN: "在已有直连时，也让经由中继节点和公共服务器的路径参与多路径传输；会占用中继的带宽"
+  enable_multipath_multi_nic:
+    en: "multipath over every network interface: connect a peer from each local interface, each in the usual way (or over both IPv4 and IPv6 with --enable-multipath-ip), and send data over all of these connections; the peer must support multipath"
+    zh-CN: "多网卡多路径：从每张本地网卡分别连接对端，每张网卡按默认方式建立连接（配合 --enable-multipath-ip 时同时建立 IPv4 和 IPv6 连接），并在这些连接上分配数据；需要对端支持多路径"
   relay_all_peer_rpc:
     en: "relay all peer rpc packets, even if the peer is not in the relay network whitelist. this can help peers not in relay network whitelist to establish p2p connection."
     zh-CN: "转发所有对等节点的RPC数据包，即使对等节点不在转发网络白名单中。这可以帮助白名单外网络中的对等节点建立P2P连接。"

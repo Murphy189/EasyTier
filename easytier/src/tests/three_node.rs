@@ -5792,7 +5792,7 @@ pub async fn multipath_spreads_data_over_direct_and_relay_paths(
         "udp",
         |cfg| {
             let mut flags = cfg.get_flags();
-            flags.enable_multipath = true;
+            flags.enable_multipath_ip = true;
             flags.multipath_packet_level = packet_level;
             flags.enable_multipath_relay = true;
             cfg.set_flags(flags);

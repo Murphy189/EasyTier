@@ -65,11 +65,10 @@ const INVALID_SERVICE_BLACKLIST_TIMEOUT: Duration = Duration::from_secs(3600);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DIRECT_CONNECT_FALLBACK_DELAY: Duration = Duration::from_millis(200);
 const DIRECT_TASK_LOOP_INTERVAL_MS: u64 = 5000;
-/// With multipath, direct connections kept to one peer: one per address
-/// family and local interface, up to this many.
-const MAX_MULTIPATH_DIRECT_CONNS: usize = 4;
 /// How often missing multipath connections to a peer are tried again.
 const MULTIPATH_EXTEND_INTERVAL: Duration = Duration::from_secs(60);
+/// How often the local interfaces multipath connects from are listed again.
+const LOCAL_INTERFACE_REFRESH: Duration = Duration::from_secs(30);
 const MAX_IPV6_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 const MAX_UDP_HOLE_PUNCH_CONNECTOR_ADDRS: usize = 16;
 
@@ -84,6 +83,12 @@ pub trait DirectConnectorHost: ManualConnectorHost {
     fn mapped_listeners(&self) -> Vec<Url>;
 
     fn is_local_ip(&self, ip: &IpAddr) -> bool;
+
+    /// The local network interfaces multipath connects from; none when the
+    /// host cannot tell them apart.
+    async fn local_interfaces(&self) -> Vec<crate::peers::multipath::links::LocalInterface> {
+        Vec::new()
+    }
 
     async fn preferred_ipv6_source(
         &self,
@@ -333,7 +338,7 @@ where
         data.peer_blacklist.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
         let policy = data.peer_manager.p2p_policy_flags();
-        let multipath = data.peer_manager.multipath_enabled();
+        data.refresh_local_interfaces().await;
         data.multipath_extended.cleanup();
         let now = Instant::now();
         data.peer_manager
@@ -357,14 +362,11 @@ where
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 let wants_connection =
                     !data.peer_manager.has_directly_connected_conn(route.peer_id)
-                        || multipath
-                            && route
-                                .feature_flag
-                                .as_ref()
-                                .is_some_and(|flag| flag.multipath_v1)
-                            && !data.multipath_extended.contains(&route.peer_id)
-                            && data.peer_manager.list_conn_addrs(route.peer_id).len()
-                                < MAX_MULTIPATH_DIRECT_CONNS;
+                        || !data.multipath_extended.contains(&route.peer_id)
+                            && data
+                                .peer_manager
+                                .missing_multipath_links(route.peer_id, route.feature_flag.as_ref())
+                                .is_some_and(|links| !links.is_empty());
                 route.peer_id != my_peer_id
                     && (static_allowed || dynamic_allowed)
                     && wants_connection
@@ -391,12 +393,59 @@ impl<H> DirectConnectorData<H>
 where
     H: DirectConnectorHost,
 {
-    /// With multipath, adds the direct connections a peer still lacks: one
-    /// over IPv6 and, over IPv4, one from each local interface, so each
-    /// network the two nodes share becomes a path of its own.
+    /// Lists the local interfaces again for multipath when it plans
+    /// connections per interface and the last list is old. EasyTier's own
+    /// virtual addresses are left out: a path through the tunnel itself
+    /// would loop.
+    async fn refresh_local_interfaces(&self) {
+        if !self.peer_manager.multipath_plans_links()
+            || !self
+                .peer_manager
+                .local_interfaces_due(LOCAL_INTERFACE_REFRESH)
+        {
+            return;
+        }
+        let mut interfaces = self.host.local_interfaces().await;
+        for interface in &mut interfaces {
+            interface
+                .ipv4s
+                .retain(|ip| !self.peer_manager.is_local_virtual_ip(&IpAddr::V4(*ip)));
+            let mut ipv6s = Vec::new();
+            for ip in std::mem::take(&mut interface.ipv6s) {
+                if !self.peer_manager.is_local_virtual_ip(&IpAddr::V6(ip))
+                    && !self.peer_manager.is_easytier_managed_ipv6(&ip).await
+                {
+                    ipv6s.push(ip);
+                }
+            }
+            interface.ipv6s = ipv6s;
+        }
+        interfaces.retain(|interface| !interface.ipv4s.is_empty() || !interface.ipv6s.is_empty());
+        self.peer_manager.set_local_interfaces(interfaces);
+    }
+
+    /// With multipath, adds the direct connections a peer still lacks, as
+    /// `PeerManagerCore::missing_multipath_links` plans them: each from its
+    /// link's interface, over its link's family. IPv4 links that no listener
+    /// of the peer can serve are left to hole punching.
     async fn extend_multipath_conns(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
         self.multipath_extended
             .insert(dst_peer_id, MULTIPATH_EXTEND_INTERVAL);
+        let feature_flag = self
+            .peer_manager
+            .get_route()
+            .get_peer_info(dst_peer_id)
+            .await
+            .and_then(|info| info.feature_flag);
+        let Some(missing) = self
+            .peer_manager
+            .missing_multipath_links(dst_peer_id, feature_flag.as_ref())
+        else {
+            return Ok(());
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
         let ip_list = self
             .peer_manager
             .get_peer_rpc_mgr()
@@ -450,57 +499,39 @@ where
             .into_iter()
             .partition(|url| matches!(url.host(), Some(Host::Ipv6(_))));
 
-        let existing = self.peer_manager.list_conn_addrs(dst_peer_id);
-        let mut count = existing.len();
-        if count >= MAX_MULTIPATH_DIRECT_CONNS {
-            return Ok(());
-        }
-        let has_v6 = existing
-            .iter()
-            .any(|(_, remote)| remote.is_some_and(|ip| ip.is_ipv6()));
-        if !has_v6 {
-            for url in &v6 {
-                if self.connect_multipath(dst_peer_id, url, None).await.is_ok() {
-                    count += 1;
-                    break;
-                }
-            }
-        }
-
-        // IPv4 from every local interface that no connection uses yet. The
-        // socket layer binds each to the interface that owns the address.
-        let used: HashSet<IpAddr> = existing
-            .iter()
-            .filter_map(|(local, remote)| {
-                remote
-                    .is_some_and(|ip| ip.is_ipv4())
-                    .then_some(*local)
-                    .flatten()
-            })
-            .collect();
-        if v4.is_empty() || !self.options.bind_device || !self.options.allow_interface_bind {
-            return Ok(());
-        }
-        let local_ipv4s = self.host.interface_addrs().await?.interface_ipv4s;
+        // Binding to a source address needs the socket layer to pick the
+        // interface that owns it.
+        let bind_allowed = self.options.bind_device && self.options.allow_interface_bind;
         let mut tasks = JoinSet::new();
-        for local in local_ipv4s
-            .into_iter()
-            .map(IpAddr::V4)
-            .filter(|local| !used.contains(local) && !local.is_loopback())
-            .take(MAX_MULTIPATH_DIRECT_CONNS.saturating_sub(count))
-        {
+        for link in missing {
+            let mut attempts: Vec<(Url, Option<SocketAddr>)> = Vec::new();
+            if link.wants_v6() && (link.bind_v6.is_none() || bind_allowed) {
+                let bind = link.bind_v6.map(|ip| SocketAddr::new(ip.into(), 0));
+                attempts.extend(v6.iter().map(|url| (url.clone(), bind)));
+            }
+            if link.wants_v4() && (link.bind_v4.is_none() || bind_allowed) {
+                let bind = link.bind_v4.map(|ip| SocketAddr::new(ip.into(), 0));
+                attempts.extend(v4.iter().map(|url| (url.clone(), bind)));
+            }
+            if attempts.is_empty() {
+                continue;
+            }
             let data = self.clone();
-            let v4 = v4.clone();
             tasks.spawn(async move {
-                for url in &v4 {
+                for (url, bind) in attempts {
                     if data
-                        .connect_multipath(dst_peer_id, url, Some(SocketAddr::new(local, 0)))
+                        .connect_multipath(dst_peer_id, &url, bind)
                         .await
                         .is_ok()
                     {
                         return;
                     }
                 }
+                tracing::debug!(
+                    ?link,
+                    dst_peer_id,
+                    "no direct connection for multipath link"
+                );
             });
         }
         let _ = tasks.join_all().await;

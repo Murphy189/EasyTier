@@ -116,17 +116,19 @@ can execute; guest ABI details and serialized TOML remain internal.
 
 The `peers/multipath` Module sends the data to one peer over several paths
 at once: each of the peer's connections, relay peers connected to it and
-the public server, with `enable_multipath` and, for relays,
-`enable_multipath_relay`. The sender decides everything. It picks each
-packet's path before encryption, adds a 12-byte trailer and sends on that
-path; every node receives multipath data and advertises `multipath_v1`.
-Each path runs the UDP pacing rate controller on per-path reports from the
-receiver. Flows stay on one path by default; `multipath_packet_level`
-spreads single packets by expected arrival and the receiver restores their
-order with an adaptive hold. The direct connector adds an IPv6 connection
-and one IPv4 connection per local interface for multipath peers, and hole
-punching still adds an IPv4 connection to a peer reached only over IPv6. See
-[the design](docs/multipath-design.md).
+the public server. Three switches choose the paths: `enable_multipath_ip`
+(IPv4 and IPv6), `enable_multipath_multi_nic` (each local interface) and
+`enable_multipath_relay` (relays); with all off a node behaves as upstream.
+The sender decides everything. It picks each packet's path before
+encryption, adds a 12-byte trailer and sends on that path; every node
+receives multipath data and advertises `multipath_v1`. Each path runs the
+UDP pacing rate controller on per-path reports from the receiver. Flows
+stay on one path by default; `multipath_packet_level` spreads single
+packets by expected arrival and the receiver restores their order with an
+adaptive hold. `peers/multipath/links.rs` plans one connection per *link*,
+an address family on a local interface; the direct connector dials missing
+links and the hole punchers punch missing IPv4 ones, from that interface.
+See [the design](docs/multipath-design.md).
 
 ## UDP FEC
 

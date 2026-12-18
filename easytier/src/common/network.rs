@@ -11,6 +11,7 @@ use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use tokio::sync::Mutex;
 
 use crate::proto::peer_rpc::GetIpListResponse;
+use easytier_core::peers::multipath::links::LocalInterface;
 
 use super::netns::NetNS;
 
@@ -463,6 +464,192 @@ pub(crate) async fn collect_local_ip_addrs(net_ns: NetNS) -> GetIpListResponse {
         let _g = net_ns.guard();
         collect_local_ip_addrs_in_current_namespace().await
     }
+}
+
+/// The physical interfaces with the addresses usable to reach peers, and
+/// which of them the system routes IPv4 and IPv6 traffic through.
+pub(crate) async fn collect_local_interfaces(net_ns: NetNS) -> Vec<LocalInterface> {
+    #[cfg(target_os = "linux")]
+    {
+        return run_in_namespace(net_ns, || async {
+            collect_local_interfaces_in_current_namespace().await
+        })
+        .await;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _g = net_ns.guard();
+        collect_local_interfaces_in_current_namespace().await
+    }
+}
+
+async fn collect_local_interfaces_in_current_namespace() -> Vec<LocalInterface> {
+    let default_v4 = local_ipv4().await.ok();
+    let default_v6 = local_ipv6().await.ok();
+    let mut interfaces: Vec<LocalInterface> = Vec::new();
+    let mut indexes = std::collections::HashMap::<String, u32>::new();
+    for iface in collect_interfaces_in_current_namespace(true).await {
+        indexes.insert(iface.name.clone(), iface.index);
+        let mut ipv4s = Vec::new();
+        let mut ipv6s = Vec::new();
+        for ip in iface.addr.iter().map(|addr| addr.ip()) {
+            match ip {
+                IpAddr::V4(v4) => {
+                    if !v4.is_loopback()
+                        && !v4.is_multicast()
+                        && !v4.is_link_local()
+                        && !v4.is_unspecified()
+                        && !ipv4s.contains(&v4)
+                    {
+                        ipv4s.push(v4);
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if !v6.is_loopback()
+                        && !v6.is_multicast()
+                        && !v6.is_unicast_link_local()
+                        && !v6.is_unspecified()
+                        && !ipv6s.contains(&v6)
+                    {
+                        ipv6s.push(v6);
+                    }
+                }
+            }
+        }
+        if ipv4s.is_empty() && ipv6s.is_empty() {
+            continue;
+        }
+        // An interface can be listed once per address.
+        if let Some(existing) = interfaces
+            .iter_mut()
+            .find(|existing| existing.name == iface.name)
+        {
+            for ip in ipv4s {
+                if !existing.ipv4s.contains(&ip) {
+                    existing.ipv4s.push(ip);
+                }
+            }
+            for ip in ipv6s {
+                if !existing.ipv6s.contains(&ip) {
+                    existing.ipv6s.push(ip);
+                }
+            }
+            continue;
+        }
+        interfaces.push(LocalInterface {
+            name: iface.name,
+            ipv4s,
+            ipv6s,
+            default_v4: false,
+            default_v6: false,
+        });
+    }
+    for interface in &mut interfaces {
+        interface.default_v4 = default_v4.is_some_and(|ip| interface.ipv4s.contains(&ip));
+        interface.default_v6 = default_v6.is_some_and(|ip| interface.ipv6s.contains(&ip));
+        // Other interfaces only count with a route out of them: one that is
+        // down, or a host-only virtual network, cannot reach a peer.
+        let mut ipv4s = Vec::new();
+        for ip in std::mem::take(&mut interface.ipv4s) {
+            if interface.default_v4
+                || routes_out(&interface.name, indexes[&interface.name], ip.into()).await
+            {
+                ipv4s.push(ip);
+            }
+        }
+        interface.ipv4s = ipv4s;
+        let mut ipv6s = Vec::new();
+        for ip in std::mem::take(&mut interface.ipv6s) {
+            if interface.default_v6
+                || routes_out(&interface.name, indexes[&interface.name], ip.into()).await
+            {
+                ipv6s.push(ip);
+            }
+        }
+        interface.ipv6s = ipv6s;
+    }
+    interfaces.retain(|interface| !interface.ipv4s.is_empty() || !interface.ipv6s.is_empty());
+    interfaces
+}
+
+/// A public address of `ip`'s family to look routes up for.
+fn route_probe_target(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => std::net::Ipv4Addr::new(8, 8, 8, 8).into(),
+        IpAddr::V6(_) => std::net::Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888).into(),
+    }
+}
+
+/// Whether traffic from `ip` can leave through `interface` towards the
+/// internet. Windows does not restrict a bound socket's route lookup to its
+/// interface, so ask the routing table for a route through that interface.
+#[cfg(windows)]
+async fn routes_out(_interface: &str, index: u32, ip: IpAddr) -> bool {
+    use windows::Win32::{
+        Foundation::NO_ERROR,
+        NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2},
+        Networking::WinSock::{
+            AF_INET, AF_INET6, IN_ADDR, IN_ADDR_0, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6,
+            SOCKADDR_INET,
+        },
+    };
+    let inet = |ip: IpAddr| match ip {
+        IpAddr::V4(ip) => SOCKADDR_INET {
+            Ipv4: SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(ip.octets()),
+                    },
+                },
+                ..Default::default()
+            },
+        },
+        IpAddr::V6(ip) => SOCKADDR_INET {
+            Ipv6: SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: ip.octets() },
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let source = inet(ip);
+    let destination = inet(route_probe_target(ip));
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut best_source = SOCKADDR_INET::default();
+    // SAFETY: every pointer refers to a live, initialised local value.
+    let ret = unsafe {
+        GetBestRoute2(
+            None,
+            index,
+            Some(&source),
+            &destination,
+            0,
+            &mut route,
+            &mut best_source,
+        )
+    };
+    ret == NO_ERROR && route.InterfaceIndex == index
+}
+
+/// Whether a socket bound to `ip` on `interface` has a route to the
+/// internet. Binding to the interface restricts the route lookup to it, and
+/// connecting a UDP socket only looks the route up: nothing is sent.
+#[cfg(not(windows))]
+async fn routes_out(interface: &str, _index: u32, ip: IpAddr) -> bool {
+    let options = easytier_core::socket::udp::UdpBindOptions::hole_punch_control()
+        .with_local_addr(Some(std::net::SocketAddr::new(ip, 0)))
+        .with_bind_device(Some(interface.to_owned()));
+    let Ok(socket) = crate::socket::udp::create_udp_socket(&options).await else {
+        return false;
+    };
+    socket
+        .connect(std::net::SocketAddr::new(route_probe_target(ip), 80))
+        .await
+        .is_ok()
 }
 
 async fn collect_local_ip_addrs_in_current_namespace() -> GetIpListResponse {

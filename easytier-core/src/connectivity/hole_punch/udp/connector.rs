@@ -240,6 +240,7 @@ where
                 self.runtime.clone(),
                 self.signaling.clone(),
                 task_info.dst_peer_id,
+                task_info.bind_v4,
             )
             .await;
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
@@ -274,6 +275,7 @@ where
                     self.runtime.clone(),
                     self.signaling.clone(),
                     task_info.dst_peer_id,
+                    None,
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
@@ -326,6 +328,7 @@ where
                     self.runtime.clone(),
                     self.signaling.clone(),
                     task_info.dst_peer_id,
+                    None,
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
@@ -405,10 +408,6 @@ where
             data.sym_to_cone_client.clear_udp_array().await;
         }
 
-        if my_nat_type.is_open() {
-            return Vec::new();
-        }
-
         data.blacklist.cleanup();
 
         let my_peer_id = data.peer_source.local_peer_id();
@@ -423,6 +422,7 @@ where
                 peer_id = task.dst_peer_id,
                 peer_nat_type = ?task.dst_nat_type,
                 ?my_nat_type,
+                bind_v4 = ?task.bind_v4,
                 "found peer to do hole punching"
             );
         }
@@ -435,6 +435,9 @@ where
         item: Self::CollectPeerItem,
     ) -> JoinHandle<Result<Self::TaskRet, Error>> {
         let data = self.0.clone();
+        if item.bind_v4.is_some() {
+            return tokio::spawn(data.cone_to_cone(item));
+        }
         let disable_sym_hole_punching = data
             .peer_source
             .p2p_policy_flags()

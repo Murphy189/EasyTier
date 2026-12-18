@@ -14,6 +14,7 @@
 //! node therefore supports multipath as a receiver whatever its own
 //! settings, and advertises that in its feature flags.
 
+pub mod links;
 pub(crate) mod receiver;
 pub(crate) mod sender;
 pub(crate) mod wire;
@@ -48,22 +49,37 @@ const IDLE: Duration = Duration::from_secs(60);
 /// The multipath settings of this node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MultipathConfig {
-    /// Spread data packets over several paths.
+    /// Spread data packets over several paths: set when any of `ip`,
+    /// `relay` and `multi_nic` is.
     pub enabled: bool,
     /// Spread single packets and restore their order at the receiver,
     /// instead of keeping each flow on one path.
     pub packet_level: bool,
     /// Let relay paths take part.
     pub relay: bool,
+    /// Connect multipath peers over both IPv4 and IPv6.
+    pub ip: bool,
+    /// Connect multipath peers from every local interface.
+    pub multi_nic: bool,
 }
 
 impl MultipathConfig {
     pub fn from_flags(flags: &crate::proto::common::Flags) -> Self {
+        let ip = flags.enable_multipath_ip;
+        let relay = flags.enable_multipath_relay;
+        let multi_nic = flags.enable_multipath_multi_nic;
         Self {
-            enabled: flags.enable_multipath || flags.multipath_packet_level,
+            enabled: ip || relay || multi_nic,
             packet_level: flags.multipath_packet_level,
-            relay: flags.enable_multipath_relay,
+            relay,
+            ip,
+            multi_nic,
         }
+    }
+
+    /// Whether this node opens more direct connections than one per peer.
+    pub fn plans_links(&self) -> bool {
+        self.ip || self.multi_nic
     }
 }
 

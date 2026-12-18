@@ -67,6 +67,7 @@ use super::{
     foreign_network::{ForeignNetworkEntryInfo, ForeignNetworkManager, ForeignNetworkRpcRegistrar},
     multipath::{
         Multipath, MultipathConfig,
+        links::{Link, LocalInterface, missing_links, plan_links},
         sender::{PathInfo, PathKey},
     },
     peer_center::instance::PeerCenterPeerManagerTrait,
@@ -772,6 +773,10 @@ pub struct PeerManagerCore {
     peer_connection_admission: PeerConnectionAdmission,
     outbound_packet_router: PeerOutboundPacketRouter,
     multipath: Arc<Multipath>,
+    /// The local interfaces multipath connects from, as last reported by
+    /// the direct connector.
+    local_interfaces: ArcSwap<Vec<LocalInterface>>,
+    local_interfaces_listed: std::sync::Mutex<Option<crate::foundation::time::Instant>>,
     recent_traffic: RecentTrafficTracker,
     peer_session_store: Arc<PeerSessionStore>,
     encryptor: Arc<dyn Encryptor + 'static>,
@@ -1150,6 +1155,8 @@ impl PeerManagerCore {
             peer_connection_admission,
             outbound_packet_router,
             multipath,
+            local_interfaces: ArcSwap::from_pointee(Vec::new()),
+            local_interfaces_listed: std::sync::Mutex::new(None),
             recent_traffic,
             peer_session_store,
             encryptor,
@@ -1618,10 +1625,64 @@ impl PeerManagerCore {
         }
     }
 
-    /// Whether this node sends over multiple paths, so more than one direct
-    /// connection to a peer is useful.
+    /// Whether this node sends over multiple paths.
     pub fn multipath_enabled(&self) -> bool {
         MultipathConfig::from_flags(&self.context.flags()).enabled
+    }
+
+    /// Whether this node plans more than one direct connection per
+    /// multipath peer, so it needs to know its local interfaces.
+    pub fn multipath_plans_links(&self) -> bool {
+        MultipathConfig::from_flags(&self.context.flags()).plans_links()
+    }
+
+    /// Whether the local interfaces are due to be listed again, because
+    /// they never were or were last listed `every` ago. Answering yes
+    /// counts as listing them.
+    pub(crate) fn local_interfaces_due(&self, every: std::time::Duration) -> bool {
+        let now = crate::foundation::time::Instant::now();
+        let mut listed = self
+            .local_interfaces_listed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if listed.is_some_and(|listed| now.saturating_duration_since(listed) < every) {
+            return false;
+        }
+        *listed = Some(now);
+        true
+    }
+
+    /// Records the local interfaces multipath connects from.
+    pub fn set_local_interfaces(&self, interfaces: Vec<LocalInterface>) {
+        if **self.local_interfaces.load() != interfaces {
+            tracing::info!(?interfaces, "multipath local interfaces changed");
+            self.local_interfaces.store(Arc::new(interfaces));
+        }
+    }
+
+    /// The direct connections `peer_id` should still get for multipath, or
+    /// `None` when none are planned for it, because the multipath switches
+    /// that add connections are off or the peer does not support multipath.
+    /// Then the usual rule applies: one direct connection is enough.
+    pub(crate) fn missing_multipath_links(
+        &self,
+        peer_id: PeerId,
+        feature_flag: Option<&crate::proto::common::PeerFeatureFlag>,
+    ) -> Option<Vec<Link>> {
+        if !feature_flag.is_some_and(|flag| flag.multipath_v1) {
+            return None;
+        }
+        let config = MultipathConfig::from_flags(&self.context.flags());
+        let interfaces = self.local_interfaces.load();
+        let links = plan_links(&config, &interfaces);
+        if links.is_empty() {
+            return None;
+        }
+        Some(missing_links(
+            &links,
+            &interfaces,
+            &self.list_conn_addrs(peer_id),
+        ))
     }
 
     /// The local and remote IP of each open connection to `peer_id`.

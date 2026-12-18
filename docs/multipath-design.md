@@ -2,17 +2,28 @@
 
 Multipath sends the data for one peer over several paths at the same time:
 each of the peer's own connections, peers that forward to it, and the
-public server this node joined. Enable it with `--enable-multipath`, or in
-TOML:
+public server this node joined. Three switches choose the paths:
+
+| Switch | Paths it adds |
+| --- | --- |
+| `--enable-multipath-ip` | Connections over both IPv4 and IPv6: IPv4 by direct dial or NAT hole punching, IPv6 by direct dial in either direction |
+| `--enable-multipath-multi-nic` | Connections from each local network interface |
+| `--enable-multipath-relay` | Relay peers and public servers |
+
+Any of them turns multipath on. `--multipath-packet-level` changes how data
+is spread over the paths and takes effect only with one of them. In TOML:
 
 ```toml
 [flags]
-enable_multipath = true
-# Optional: split single packets across paths and restore their order.
-multipath_packet_level = true
+enable_multipath_ip = true
+enable_multipath_multi_nic = true
 # Optional: let relay peers and public servers carry part of the data.
 enable_multipath_relay = true
+# Optional: split single packets across paths and restore their order.
+multipath_packet_level = true
 ```
+
+With every switch off, a node behaves exactly as without this change.
 
 Multipath is disabled by default. Only the sender's settings matter. Every
 node that has this change can receive multipath data and advertises that in
@@ -41,30 +52,70 @@ Relay paths are skipped under `p2p_only`. Relay peers that set
 
 ### More direct connections
 
-A node normally keeps a single direct connection to a peer. With multipath
-enabled, the direct connector also adds the connections a multipath-capable
-peer still lacks:
+A node normally keeps a single direct connection to a peer.
+`enable_multipath_ip` and `enable_multipath_multi_nic` plan more for each
+peer that advertises `multipath_v1`: one connection per *link*, an address
+family on a local interface (`peers/multipath/links.rs`).
 
-- one over IPv6, if no connection uses IPv6;
-- over IPv4, one from each local interface that no connection uses yet.
+| `ip` | `multi_nic` | Links per peer |
+| --- | --- | --- |
+| off | off | None: the usual single connection |
+| on | off | IPv4 and IPv6, from the interfaces the system routes through |
+| off | on | One connection of either family from each interface, made as a node without multipath makes its first one |
+| on | on | IPv4 and IPv6 from each interface |
 
-The socket layer binds each IPv4 connection to the interface that owns its
-source address. The two nodes therefore get one path for each network they
-can reach each other over, such as a second uplink.
+A link counts per interface, not per address. An interface with several
+addresses of a family, such as IPv6 privacy addresses next to a stable one,
+gets one connection of that family. Each open connection serves the link
+that matches its family and the interface that owns its local address. A
+local address that cannot be read, or is unspecified as on a listener bound
+to all addresses, counts as the default interface of its family. A remote
+address that cannot be read counts as IPv4. At most eight links are planned
+per peer, and no link is missing once a peer has eight connections.
 
-There are at most four connections per peer, counting connections in both
-directions. Missing connections are tried again at most once a minute.
-These extra connections use the ordinary listeners and handshake.
+Both nodes plan their own links, so each one's interfaces get connections
+whichever end dials. When one end blocks inbound IPv6, the other end's dial
+fails, but the blocked end's own dial out succeeds.
 
-Hole punching works beside this. Without multipath, the UDP and TCP hole
-punchers skip a peer once it has any direct connection. With multipath on
-both ends they skip it only once it has an IPv4 connection, because hole
-punching only makes IPv4 connections. A peer reached over IPv6 is therefore
-still punched over IPv4 when that side is behind NAT, and the punched
-connection becomes a path of its own. The reverse also holds: when the IPv4
-connection came first from hole punching, the direct connector still adds
-the IPv6 one. A connection whose remote address cannot be read counts as
-IPv4, so punching does not repeat for it.
+The interfaces come from the host. The native host lists the physical
+interfaces with their addresses, without link-local, loopback or EasyTier's
+own virtual addresses. It marks the interface the system routes IPv4 and
+IPv6 traffic through. Another interface keeps an address only if a route to
+the internet leaves through that interface. That leaves out interfaces that
+are down and host-only virtual networks. On Linux and macOS a socket bound
+to the interface looks the route up; Windows asks `GetBestRoute2`
+restricted to the interface. Hosts that cannot tell interfaces apart, such
+as mobile platforms, report none. Multi-NIC then plans nothing beyond the
+usual connection, and `ip` plans unbound links. The list is refreshed at
+most every 30 seconds.
+
+The links of the default interface are not bound to an address, so every
+usual way to connect can serve them. Links of other interfaces bind to one
+of that interface's addresses, a global one for IPv6 where there is one.
+The socket layer then binds the socket to the interface itself.
+
+The direct connector serves a missing link by dialing the peer's
+listeners over the link's family, from the link's address. Missing links
+of a peer are tried again at most once a minute. These connections use the
+ordinary listeners and handshake.
+
+### Hole punching
+
+Hole punching only makes IPv4 connections. Without planned links, the UDP
+and TCP hole punchers skip a peer once it has any direct connection, as
+upstream. With planned links they serve the missing IPv4 links:
+
+- A missing link on the default interface uses the usual punching, every
+  NAT method included. A peer reached only over IPv6 is therefore still
+  punched over IPv4 when it is behind NAT.
+- A missing IPv4 link on another interface is punched from a UDP socket
+  bound to that interface's address. STUN through that socket gives that
+  interface's own NAT mapping. No probe has classified that NAT, so these
+  punches only use the cone method, and only toward a peer whose NAT is
+  open or a cone. Both ends start them, since each serves its own
+  interfaces.
+
+TCP hole punching stays on the default interface.
 
 ## Wire format
 
@@ -214,7 +265,13 @@ that ping and TCP still work.
 - Packet level adds delay of up to the hold time whenever a packet is lost
   and never arrives. TCP inside the tunnel may also treat the reordering
   that remains as loss.
-- Extra IPv4 connections from each local interface are only made to
-  listeners the peer can be reached on directly. Hole punching adds at most
-  one IPv4 connection, from the interface the operating system routes
-  through, and there is no hole punching over IPv6.
+- A link of an interface other than the default one reaches whichever
+  interface of the peer its route leads to. The peer chooses its own
+  interfaces only for the connections it dials.
+- Hole punching from an interface other than the default one only works
+  when both that interface's NAT and the peer's are open or cones. TCP hole
+  punching and the symmetric NAT methods stay on the default interface.
+- There is no IPv6 hole punching. When both ends block inbound IPv6, no
+  IPv6 connection forms.
+- An interface counts only with a route to the internet, so two interfaces
+  on one LAN without a gateway are not used for multi-NIC.

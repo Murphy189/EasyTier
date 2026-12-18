@@ -155,6 +155,18 @@ impl RuntimeUdpSocketFactory {
             return BindDev::Auto;
         }
 
+        // A hole-punch socket given an interface's own address punches from
+        // that interface, which multipath uses for interfaces other than the
+        // one the system routes through. Loopback control sockets stay as
+        // they are.
+        if options.purpose == UdpSocketPurpose::HolePunchControl
+            && options
+                .local_addr
+                .is_some_and(|addr| !addr.ip().is_unspecified() && !addr.ip().is_loopback())
+        {
+            return BindDev::Auto;
+        }
+
         BindDev::Disabled
     }
 }
@@ -447,6 +459,27 @@ mod tests {
         assert!(matches!(
             factory.bind_device_for(&UdpBindOptions::hole_punch_control()),
             BindDev::Disabled
+        ));
+        assert!(matches!(
+            factory.bind_device_for(
+                &UdpBindOptions::hole_punch_control()
+                    .with_local_addr(Some(SocketAddr::from(([0, 0, 0, 0], 0))))
+            ),
+            BindDev::Disabled
+        ));
+        assert!(matches!(
+            factory.bind_device_for(
+                &UdpBindOptions::hole_punch_control()
+                    .with_local_addr(Some(SocketAddr::from(([127, 0, 0, 1], 0))))
+            ),
+            BindDev::Disabled
+        ));
+        assert!(matches!(
+            factory.bind_device_for(
+                &UdpBindOptions::hole_punch_control()
+                    .with_local_addr(Some(SocketAddr::from(([10, 0, 0, 5], 0))))
+            ),
+            BindDev::Auto
         ));
     }
 

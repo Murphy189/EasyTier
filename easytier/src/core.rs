@@ -1980,9 +1980,10 @@ enabled = true
             "--enable-udp-fec-quic",
             "--enable-udp-fec-adaptive",
             "--enable-udp-pacing",
-            "--enable-multipath",
+            "--enable-multipath-ip",
             "--multipath-packet-level",
             "--enable-multipath-relay",
+            "--enable-multipath-multi-nic",
         ])
         .unwrap();
         assert_eq!(patch.enable_encryption, Some(true));
@@ -1999,9 +2000,10 @@ enabled = true
         assert_eq!(patch.enable_udp_fec_quic, Some(true));
         assert_eq!(patch.enable_udp_fec_adaptive, Some(true));
         assert_eq!(patch.enable_udp_pacing, Some(true));
-        assert_eq!(patch.enable_multipath, Some(true));
+        assert_eq!(patch.enable_multipath_ip, Some(true));
         assert_eq!(patch.multipath_packet_level, Some(true));
         assert_eq!(patch.enable_multipath_relay, Some(true));
+        assert_eq!(patch.enable_multipath_multi_nic, Some(true));
         assert_eq!(patch.enable_ipv6, None);
 
         let patch = parse_flags(&[
