@@ -15,8 +15,12 @@
 //!   reordered, so one flow is limited to one path.
 //!
 //! A path that has not been measured yet, or not recently, gets a probe
-//! packet now and then, delivered out of order, so its rate is known when
-//! the other paths fill up.
+//! now and then: a small packet of its own, which the receiver counts and
+//! drops, so its round-trip time is known when the other paths fill up.
+//! A path that was sent packets and has not answered for a second more
+//! than its round trip takes no data until it answers again, so a path
+//! that never worked, or stopped working, loses little data while its
+//! probes find out whether it came back.
 
 use std::collections::HashMap;
 
@@ -29,7 +33,7 @@ use crate::{
     },
 };
 
-use super::wire::{FLAG_ORDERED, PathFeedback, Trailer};
+use super::wire::{FLAG_ORDERED, FLAG_PROBE, PathFeedback, Trailer};
 use crate::config::PeerId;
 
 /// The rate assumed for a path that has not been measured, in bytes per
@@ -41,11 +45,17 @@ const DEFAULT_RTT: Duration = Duration::from_millis(100);
 /// A virtual queue longer than this is cut, so a burst does not commit a
 /// path to packets far into the future.
 const MAX_BACKLOG: Duration = Duration::from_millis(200);
-/// A path that took no packet for this long gets one as a probe.
+/// A path that took no packet for this long gets a probe.
 const PROBE_INTERVAL: Duration = Duration::from_millis(500);
+/// The size a probe counts as against a path's queue and load.
+const PROBE_LEN: usize = 64;
 /// A path that was sent packets but reported nothing for this long is
 /// considered broken; it only gets probes until reports resume.
 const DEAD_AFTER: Duration = Duration::from_secs(3);
+/// A path that has not answered for this long beyond its round trip takes
+/// no data until it answers. Receivers report every few hundred
+/// milliseconds while packets arrive.
+const SUSPECT_AFTER: Duration = Duration::from_secs(1);
 /// A measured rate stays usable for weighting this long after the reports
 /// that measured it stopped.
 const BANDWIDTH_MEMORY: Duration = Duration::from_secs(30);
@@ -133,6 +143,13 @@ impl SendPath {
             probes: 0,
             loaded: false,
         }
+    }
+
+    /// Packets went out and no report followed in the time one should
+    /// have: the path may not deliver.
+    fn suspect(&self, now: Instant) -> bool {
+        self.unanswered_since
+            .is_some_and(|since| now.saturating_duration_since(since) > SUSPECT_AFTER + self.rtt())
     }
 
     fn dead(&self, now: Instant) -> bool {
@@ -295,6 +312,19 @@ impl Destination {
         best.map(|(index, _)| index)
     }
 
+    /// The probe to send now, if a path is due for one. The caller sends a
+    /// packet of its own with the returned trailer, which the receiver
+    /// counts for the path and drops.
+    pub fn take_probe(&mut self, now: Instant) -> Option<Assignment> {
+        if self.paths.len() < 2 {
+            return None;
+        }
+        let index = self.probe_candidate(now)?;
+        let mut assignment = self.send_on(index, PROBE_LEN, false, true, now);
+        assignment.trailer.flags |= FLAG_PROBE;
+        Some(assignment)
+    }
+
     /// Picks the path for a packet of `len` bytes. With `ordered`, packets
     /// are spread by expected arrival; otherwise `flow` keeps a flow on one
     /// path.
@@ -308,23 +338,20 @@ impl Destination {
         if self.paths.is_empty() {
             return None;
         }
-        let usable: Vec<usize> = (0..self.paths.len())
-            .filter(|&index| !self.paths[index].dead(now))
-            .collect();
-
-        if self.paths.len() > 1
-            && let Some(index) = self.probe_candidate(now)
-        {
-            // Probes are delivered out of order, so a slow probe does not
-            // hold up the ordered stream.
-            return Some(self.send_on(index, len, false, true, now));
-        }
-
-        let candidates = if usable.is_empty() {
-            (0..self.paths.len()).collect()
-        } else {
-            usable
+        // Paths that answer, or were not tried yet; if none, those not
+        // given up yet; if none, every path.
+        let pick = |filter: &dyn Fn(&SendPath) -> bool| -> Vec<usize> {
+            (0..self.paths.len())
+                .filter(|&index| filter(&self.paths[index]))
+                .collect()
         };
+        let mut candidates = pick(&|path| !path.suspect(now));
+        if candidates.is_empty() {
+            candidates = pick(&|path| !path.dead(now));
+        }
+        if candidates.is_empty() {
+            candidates = (0..self.paths.len()).collect();
+        }
         if ordered {
             let index = self.earliest_arrival(&candidates, len, now);
             Some(self.send_on(index, len, true, false, now))

@@ -261,6 +261,20 @@ fn simulate_flows(
                 arrivals.insert((at, event), (packet, index));
             }
             next_send += interval;
+            if let Some(probe) = dest.take_probe(now) {
+                let mut packet = data(u32::MAX);
+                let mut trailer = probe.trailer;
+                trailer.inner_type = PacketType::Data as u8;
+                add_trailer(&mut packet, &trailer);
+                let PathKey::Gateway(index) = probe.key else {
+                    unreachable!()
+                };
+                let index = index as usize - 1;
+                if let Some(at) = sims[index].send(LEN, now) {
+                    event += 1;
+                    arrivals.insert((at, event), (packet, index));
+                }
+            }
         }
         while let Some(entry) = arrivals.first_entry() {
             if entry.key().0 > now {
@@ -349,9 +363,9 @@ fn packet_level_prefers_the_fast_path_when_it_suffices() {
         result.out_of_order, result.max_hold, result.final_hold
     );
     assert!(slow < 1.0, "slow path carried {slow:.2} Mbit/s");
-    // Once settled, only the probes that keep the idle path measured
-    // arrive out of order.
-    assert!(result.out_of_order <= 8, "{}", result.out_of_order);
+    // Probes keep the idle path measured without carrying data, so nothing
+    // arrives out of order once settled.
+    assert!(result.out_of_order <= 2, "{}", result.out_of_order);
     // Once the slow path is known, a gap no longer waits for it.
     assert!(
         result.final_hold < Duration::from_millis(60),
@@ -375,4 +389,71 @@ fn flow_level_spreads_many_flows_over_paths() {
     // split is coarser than per packet, but every path carries its part.
     assert!(total > 130.0, "total {total:.1} Mbit/s, paths {shares:.1?}");
     assert!(shares.iter().all(|share| *share > 10.0), "{shares:.1?}");
+}
+
+#[test]
+fn probes_carry_no_data_and_a_dead_path_gets_none() {
+    use super::receiver::Source;
+    use super::wire::{FLAG_PROBE, PathFeedback, Trailer, add_trailer, take_trailer};
+    use crate::peers::conn::fec::adaptive::{Report, Timing};
+
+    let mut now = Instant::now();
+    let mut dest = Destination::default();
+    two_paths(&mut dest, now);
+    let feedback = |path_id: u8, highest: u64| PathFeedback {
+        path_id,
+        report: Report {
+            expected: 1,
+            received: 1,
+            ..Default::default()
+        },
+        timing: Timing {
+            highest,
+            ..Default::default()
+        },
+    };
+    // Path 1 answers, path 2 never does: a ping a second for a minute, each
+    // of a new flow, so each could go to either path.
+    let mut on_dead = 0;
+    let mut probes = 0;
+    let mut sequence = 0;
+    for ping in 0..60u64 {
+        let flow = crate::packet::FlowHash::from_raw(ping + 1);
+        let assignment = dest.assign(84, Some(flow), false, now).unwrap();
+        assert_eq!(assignment.trailer.flags & FLAG_PROBE, 0);
+        if assignment.trailer.path_id == 2 {
+            on_dead += 1;
+        }
+        if let Some(probe) = dest.take_probe(now) {
+            assert_ne!(probe.trailer.flags & FLAG_PROBE, 0);
+            probes += 1;
+        }
+        now += Duration::from_millis(30);
+        sequence += 1;
+        dest.on_feedback(sequence, &[feedback(1, ping)], now);
+        now += Duration::from_millis(970);
+    }
+    // The dead path may take pings until it had time to answer; after
+    // that, only its probes go to it.
+    assert!(on_dead <= 2, "{on_dead} pings went to the dead path");
+    assert!(probes > 10, "the dead path is still probed: {probes}");
+
+    // The receiver counts a probe for its path and delivers nothing.
+    let mut packet = data(1);
+    add_trailer(
+        &mut packet,
+        &Trailer {
+            path_id: 2,
+            flags: FLAG_PROBE,
+            inner_type: PacketType::Data as u8,
+            path_seq: 0,
+            stream_seq: 0,
+        },
+    );
+    let trailer = take_trailer(&mut packet).unwrap();
+    let mut source = Source::new(now);
+    let mut out = Vec::new();
+    source.on_packet(&trailer, packet, 64, now, &mut out);
+    assert!(out.is_empty());
+    assert_eq!(source.path_count(), 1);
 }

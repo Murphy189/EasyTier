@@ -302,7 +302,9 @@ impl Source {
         path.bytes += len as u64;
         path.last_seen = now;
 
-        if trailer.ordered() {
+        if trailer.probe() {
+            // Counted for its path above; it carries nothing to deliver.
+        } else if trailer.ordered() {
             self.reorder.push(trailer.stream_seq, packet, now, out);
         } else {
             out.push(packet);

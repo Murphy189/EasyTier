@@ -36,6 +36,8 @@ use crate::{
 pub(crate) const TRAILER_SIZE: usize = 12;
 /// The receiver should deliver packets in `stream_seq` order.
 pub(crate) const FLAG_ORDERED: u8 = 0x01;
+/// The packet only measures its path: the receiver counts it and drops it.
+pub(crate) const FLAG_PROBE: u8 = 0x02;
 
 const FEEDBACK_VERSION: u8 = 1;
 const FEEDBACK_HEADER_SIZE: usize = 12;
@@ -55,6 +57,10 @@ pub(crate) struct Trailer {
 impl Trailer {
     pub fn ordered(&self) -> bool {
         self.flags & FLAG_ORDERED != 0
+    }
+
+    pub fn probe(&self) -> bool {
+        self.flags & FLAG_PROBE != 0
     }
 
     fn encode(&self) -> [u8; TRAILER_SIZE] {

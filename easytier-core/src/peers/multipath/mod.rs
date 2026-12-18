@@ -215,6 +215,29 @@ impl Multipath {
     }
 
     /// A path could not take a packet.
+    /// A probe packet from `src` to `dst` and the path to send it on, if a
+    /// path of `dst` is due for one.
+    pub fn take_probe(
+        &self,
+        src: PeerId,
+        dst: PeerId,
+        now: Instant,
+    ) -> Option<(PathKey, ZCPacket)> {
+        let Assignment { key, mut trailer } = {
+            let mut destinations = self.destinations.lock();
+            let state = destinations.get_mut(&dst)?;
+            if !state.capable {
+                return None;
+            }
+            state.destination.take_probe(now)?
+        };
+        trailer.inner_type = PacketType::Data as u8;
+        let mut packet = ZCPacket::new_with_payload(&[]);
+        packet.fill_peer_manager_hdr(src, dst, PacketType::Data as u8);
+        add_trailer(&mut packet, &trailer);
+        Some((key, packet))
+    }
+
     pub fn path_failed(&self, dst: PeerId, key: PathKey) {
         if let Some(state) = self.destinations.lock().get_mut(&dst) {
             state.destination.remove_path(key);
