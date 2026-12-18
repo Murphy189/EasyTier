@@ -46,6 +46,25 @@ pub(crate) fn parse_flow_hash(packet: &ZCPacket) -> Option<FlowHash> {
     Some(flow_hash)
 }
 
+/// The flow multipath keeps on one path: a TCP or UDP flow as above, and
+/// otherwise, for other protocols such as ICMP and for fragments, the
+/// packets of one protocol between two addresses, so that they are not
+/// spread and reordered either.
+pub(crate) fn parse_multipath_flow_hash(packet: &ZCPacket) -> Option<FlowHash> {
+    if let Some(key) = parse_flow_key(packet) {
+        return Some(FlowHash::from(key));
+    }
+    let parsed = parse_ip_packet(packet.payload())?;
+    if !parsed.has_valid_length {
+        return None;
+    }
+    Some(FlowHash::from(FlowKey {
+        src: SocketAddr::new(parsed.src_ip, 0),
+        dst: SocketAddr::new(parsed.dst_ip, 0),
+        protocol: parsed.protocol,
+    }))
+}
+
 fn parse_flow_key(packet: &ZCPacket) -> Option<FlowKey> {
     let parsed = parse_ip_packet(packet.payload())?;
     // Skip every actual fragment, including the first one with ports.
@@ -164,6 +183,23 @@ mod tests {
         let unwrapped = wrapped.foreign_network_packet();
         assert_eq!(unwrapped.flow_hash, key);
         assert_eq!(unwrapped.payload(), original.payload());
+    }
+
+    #[test]
+    fn multipath_keeps_other_protocols_and_fragments_together() {
+        let icmp = parse_multipath_flow_hash(&ipv4(1, 0, 0));
+        assert!(icmp.is_some());
+        assert_eq!(icmp, parse_multipath_flow_hash(&ipv4(1, 0, 7)));
+        assert_ne!(icmp, parse_multipath_flow_hash(&ipv4(50, 0, 0)));
+        let fragments = parse_multipath_flow_hash(&ipv4(17, 0x2000, 99));
+        assert!(fragments.is_some());
+        assert_eq!(fragments, parse_multipath_flow_hash(&ipv4(17, 1, 99)));
+        assert_eq!(
+            parse_multipath_flow_hash(&ipv4(17, 0, 0)),
+            parse_flow_hash(&ipv4(17, 0, 0))
+        );
+        // Flow bindings of connections keep their rule: no flow.
+        assert!(parse_flow_hash(&ipv4(1, 0, 0)).is_none());
     }
 
     #[test]

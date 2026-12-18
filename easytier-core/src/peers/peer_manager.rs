@@ -2783,10 +2783,18 @@ impl PeerOutboundPacketRouter {
         dst: PeerId,
         p2p_only: bool,
     ) -> Result<(), Error> {
+        // Multipath also keeps packets without a TCP or UDP flow, such as
+        // pings, together; the packets' own flow hash keeps its rule.
+        let mut flows = Vec::new();
         msg.for_each_packet_mut(|packet| {
             if packet.flow_hash.is_none() {
                 packet.flow_hash = crate::packet::flow::parse_flow_hash(packet);
             }
+            flows.push(
+                packet
+                    .flow_hash
+                    .or_else(|| crate::packet::flow::parse_multipath_flow_hash(packet)),
+            );
         });
         self.counters
             .compress_tx_bytes_before
@@ -2797,9 +2805,9 @@ impl PeerOutboundPacketRouter {
             .with_context(|| "compress failed")?;
 
         let mut result = Ok(());
-        for mut packet in msg.into_batch() {
+        for (index, mut packet) in msg.into_batch().into_iter().enumerate() {
             let now = crate::foundation::time::Instant::now();
-            let flow = packet.flow_hash;
+            let flow = flows.get(index).copied().flatten();
             let key = self.multipath.prepare(dst, &mut packet, flow, now);
             if !self.is_secure_mode_enabled {
                 self.encryptor
