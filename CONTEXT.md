@@ -128,7 +128,8 @@ packets by expected arrival and the receiver restores their order with an
 adaptive hold. `peers/multipath/links.rs` plans one connection per *link*,
 an address family on a local interface; the direct connector dials missing
 links and the hole punchers punch missing IPv4 ones, from that interface.
-See [the design](docs/multipath-design.md).
+See [the user guide](docs/multipath.md) and
+[the design](docs/multipath-design.md).
 
 ## UDP FEC
 

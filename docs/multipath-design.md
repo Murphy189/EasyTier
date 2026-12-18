@@ -2,7 +2,11 @@
 
 Multipath sends the data for one peer over several paths at the same time:
 each of the peer's own connections, peers that forward to it, and the
-public server this node joined. Three switches choose the paths:
+public server this node joined. This document describes how it works. For
+setup, common configurations and troubleshooting, see
+[the multipath user guide](multipath.md).
+
+Three switches choose the paths:
 
 | Switch | Paths it adds |
 | --- | --- |
@@ -145,7 +149,7 @@ count x [path_id u8][reserved 3 bytes]
 ```
 
 These are the loss counts and timing of the UDP FEC loss report (see
-[the FEC design](udp-fec-design.md#pacing)), per path. Feedback travels like
+[adaptive FEC and pacing](udp-fec-adaptive-rate.md#pacing)), per path. Feedback travels like
 any other control packet to the sender. A path's report is due 200 ms after
 the first packet of its interval.
 
