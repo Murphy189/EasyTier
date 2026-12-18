@@ -457,3 +457,87 @@ fn probes_carry_no_data_and_a_dead_path_gets_none() {
     assert!(out.is_empty());
     assert_eq!(source.path_count(), 1);
 }
+
+#[test]
+fn a_paused_flow_returns_to_the_fastest_path() {
+    use super::wire::PathFeedback;
+    use crate::peers::conn::fec::adaptive::Report;
+
+    // Both paths answer: path 1 is the slow one, path 2 the fast one.
+    let mut sequence = 0;
+    let mut answer = |dest: &mut Destination, now: Instant| {
+        sequence += 1;
+        let entries: Vec<PathFeedback> = [1, 2]
+            .map(|path_id| PathFeedback {
+                path_id,
+                report: Report {
+                    expected: 1,
+                    received: 1,
+                    ..Default::default()
+                },
+                // Names no packet sent, so it times no round trip: the
+                // paths keep their hints.
+                timing: crate::peers::conn::fec::adaptive::Timing {
+                    highest: u64::MAX,
+                    ..Default::default()
+                },
+            })
+            .to_vec();
+        dest.on_feedback(sequence, &entries, now);
+    };
+    let mut now = Instant::now();
+    let mut dest = Destination::default();
+    dest.update_paths(
+        vec![
+            PathInfo {
+                key: PathKey::Gateway(10),
+                rtt_hint: Some(Duration::from_millis(120)),
+                label: "slow".into(),
+            },
+            PathInfo {
+                key: PathKey::Gateway(11),
+                rtt_hint: Some(Duration::from_millis(5)),
+                label: "fast".into(),
+            },
+        ],
+        now,
+    );
+    let fast = PathKey::Gateway(11);
+    let slow = PathKey::Gateway(10);
+    let ping = crate::packet::FlowHash::from_raw(7);
+
+    // A transfer fills the fast path, and a ping starting meanwhile goes to
+    // the slow one.
+    let bulk = crate::packet::FlowHash::from_raw(1000);
+    for packet in 0..2000 {
+        let assignment = dest.assign(1200, Some(bulk), false, now).unwrap();
+        assert_eq!(assignment.key, fast);
+        now += Duration::from_micros(500);
+        if packet % 200 == 0 {
+            answer(&mut dest, now);
+        }
+    }
+    assert_eq!(dest.assign(84, Some(ping), false, now).unwrap().key, slow);
+
+    // Once the transfer ended, the ping's next echo, a second later, finds
+    // the fast path idle and moves back to it.
+    for echo in 0..10 {
+        now += Duration::from_millis(100);
+        answer(&mut dest, now);
+        now += Duration::from_millis(900);
+        let assignment = dest.assign(84, Some(ping), false, now).unwrap();
+        assert_eq!(assignment.key, fast, "echo {echo}");
+    }
+
+    // Packets closer together than the slowest round trip stay on the path
+    // of the packets before them, so nothing is reordered.
+    let burst = crate::packet::FlowHash::from_raw(8);
+    let first = dest.assign(1200, Some(burst), false, now).unwrap().key;
+    for _ in 0..50 {
+        now += Duration::from_millis(50);
+        assert_eq!(
+            dest.assign(1200, Some(burst), false, now).unwrap().key,
+            first
+        );
+    }
+}

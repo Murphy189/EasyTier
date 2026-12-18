@@ -11,8 +11,13 @@
 //!   earlier, so the paths fill in proportion to their rates and the delay
 //!   difference stays small. The receiver restores the order.
 //! * Flow level: a new flow goes to the path whose recent load is lowest
-//!   relative to its rate, and stays there. Packets of a flow are never
-//!   reordered, so one flow is limited to one path.
+//!   relative to its rate, the shorter round trip breaking ties, and stays
+//!   there while it keeps sending. Packets of a flow are never reordered, so
+//!   one flow is limited to one path. A flow that paused for longer than
+//!   the slowest path's round trip has nothing left in flight, so it is
+//!   placed again, on the path where its packet would arrive first: light
+//!   flows, such as interactive traffic, so move back to the fastest path
+//!   as soon as a transfer that pushed them off it ended.
 //!
 //! A path that has not been measured yet, or not recently, gets a probe
 //! now and then: a small packet of its own, which the receiver counts and
@@ -62,6 +67,8 @@ const BANDWIDTH_MEMORY: Duration = Duration::from_secs(30);
 /// Flow bindings: buckets, and how long an idle binding is kept.
 const FLOW_BUCKETS: u64 = 4096;
 const FLOW_IDLE: Duration = Duration::from_secs(120);
+/// Added to the slowest round trip before a paused flow is placed again.
+const FLOW_SETTLE_MARGIN: Duration = Duration::from_millis(20);
 /// How fast the per-path load average follows the bytes sent.
 const LOAD_HALF_LIFE: Duration = Duration::from_millis(500);
 /// Paths kept per destination.
@@ -356,7 +363,7 @@ impl Destination {
             let index = self.earliest_arrival(&candidates, len, now);
             Some(self.send_on(index, len, true, false, now))
         } else {
-            let index = self.flow_path(&candidates, flow, now);
+            let index = self.flow_path(&candidates, flow, len, now);
             Some(self.send_on(index, len, false, false, now))
         }
     }
@@ -377,22 +384,51 @@ impl Destination {
         best.0
     }
 
-    fn flow_path(&mut self, candidates: &[usize], flow: Option<FlowHash>, now: Instant) -> usize {
+    fn flow_path(
+        &mut self,
+        candidates: &[usize],
+        flow: Option<FlowHash>,
+        len: usize,
+        now: Instant,
+    ) -> usize {
         let bucket = flow.map(|flow| {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             flow.hash(&mut hasher);
             hasher.finish() % FLOW_BUCKETS
         });
+        // After a pause this long, the flow's earlier packets arrived on any
+        // path, so a new path cannot reorder them.
+        let settled = candidates
+            .iter()
+            .map(|&index| self.paths[index].rtt())
+            .max()
+            .unwrap_or(DEFAULT_RTT)
+            + FLOW_SETTLE_MARGIN;
+        let mut paused = false;
         if let Some(bucket) = bucket
             && let Some((id, last)) = self.flows.get_mut(&bucket)
-            && now.saturating_duration_since(*last) < FLOW_IDLE
-            && let Some(index) = candidates
-                .iter()
-                .copied()
-                .find(|&index| self.paths[index].id == *id)
         {
-            *last = now;
+            let idle = now.saturating_duration_since(*last);
+            if idle <= settled
+                && let Some(index) = candidates
+                    .iter()
+                    .copied()
+                    .find(|&index| self.paths[index].id == *id)
+            {
+                *last = now;
+                return index;
+            }
+            paused = idle < FLOW_IDLE;
+        }
+        if paused {
+            // A flow that sent before: its next packets likely look like its
+            // last ones, so it goes where this one arrives first, which is
+            // what the paths' queues show now, not their average load.
+            let index = self.earliest_arrival(candidates, len, now);
+            if let Some(bucket) = bucket {
+                self.flows.insert(bucket, (self.paths[index].id, now));
+            }
             return index;
         }
         let mut best = (candidates[0], f64::MAX);
