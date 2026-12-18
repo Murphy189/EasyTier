@@ -5,11 +5,20 @@ use crate::packet::{
     PEER_MANAGER_HEADER_SIZE, PacketType, UDP_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
 };
 
-use super::codec::WINDOW;
+use super::{
+    adaptive::{Report, Timing},
+    codec::WINDOW,
+};
 
 const KIND_OFFSET: usize = 8;
 pub(super) const SOURCE_HEADER_SIZE: usize = 9;
 pub(super) const REPAIR_HEADER_SIZE: usize = 14;
+/// A loss report from the receiver of the other direction. Sent only to a
+/// peer that negotiated adaptive FEC; an older peer rejects this kind.
+const FEEDBACK: u8 = KIND_MASK;
+pub(super) const FEEDBACK_SIZE: usize = 10 + 5 * 4;
+/// With the timing fields for rate control appended.
+pub(super) const TIMED_FEEDBACK_SIZE: usize = FEEDBACK_SIZE + 8 + 3 * 4;
 // Keep native TUN reservation tied to the largest expansion of a peer packet.
 const _: () = assert!(REPAIR_HEADER_SIZE + 2 == crate::packet::FEC_MAX_OVERHEAD);
 
@@ -18,6 +27,7 @@ pub(super) enum FrameKind {
     Plain,
     Source,
     Repair,
+    Feedback,
     Invalid,
 }
 
@@ -39,6 +49,7 @@ pub(super) fn classify(packet: &ZCPacket) -> FrameKind {
         0 => FrameKind::Plain,
         SOURCE if kind == SOURCE => FrameKind::Source,
         REPAIR => FrameKind::Repair,
+        FEEDBACK if kind == FEEDBACK => FrameKind::Feedback,
         _ => FrameKind::Invalid,
     }
 }
@@ -118,6 +129,63 @@ pub(super) fn parse_repair(
         return None;
     }
     Some((first, count, repair, symbol))
+}
+
+/// `sequence:u64`, `0xc0:u8`, `reserved_zero:u8`, then the report counters
+/// as `u32`, then optionally `highest_source_id:u64` and the other timing
+/// fields as `u32`. A longer frame is accepted, so later versions can append
+/// fields.
+pub(super) fn wrap_feedback(sequence: u64, report: &Report, timing: Option<&Timing>) -> ZCPacket {
+    let mut data = Vec::with_capacity(TIMED_FEEDBACK_SIZE);
+    data.extend_from_slice(&sequence.to_le_bytes());
+    data.push(FEEDBACK);
+    data.push(0);
+    for value in [
+        report.expected,
+        report.received,
+        report.recovered,
+        report.random_lost,
+        report.burst_lost,
+    ] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    if let Some(timing) = timing {
+        data.extend_from_slice(&timing.highest.to_le_bytes());
+        for value in [timing.hold_us, timing.received_bytes, timing.interval_us] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    wrap(&data)
+}
+
+pub(super) fn parse_feedback(packet: &ZCPacket) -> Option<(u64, Report, Option<Timing>)> {
+    if classify(packet) != FrameKind::Feedback {
+        return None;
+    }
+    let data = packet.tunnel_payload();
+    if data.len() < FEEDBACK_SIZE || data[9] != 0 {
+        return None;
+    }
+    let sequence = u64::from_le_bytes(data[..8].try_into().ok()?);
+    let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    let field = |index: usize| u32_at(10 + index * 4);
+    let timing = (data.len() >= TIMED_FEEDBACK_SIZE).then(|| Timing {
+        highest: u64::from_le_bytes(data[FEEDBACK_SIZE..FEEDBACK_SIZE + 8].try_into().unwrap()),
+        hold_us: u32_at(FEEDBACK_SIZE + 8),
+        received_bytes: u32_at(FEEDBACK_SIZE + 12),
+        interval_us: u32_at(FEEDBACK_SIZE + 16),
+    });
+    Some((
+        sequence,
+        Report {
+            expected: field(0),
+            received: field(1),
+            recovered: field(2),
+            random_lost: field(3),
+            burst_lost: field(4),
+        },
+        timing,
+    ))
 }
 
 pub(super) fn restore_peer(peer: &[u8]) -> Option<ZCPacket> {
@@ -250,6 +318,57 @@ mod tests {
     }
 
     #[test]
+    fn feedback_roundtrip_and_rejection() {
+        let report = Report {
+            expected: 1,
+            received: 2,
+            recovered: 3,
+            random_lost: 4,
+            burst_lost: u32::MAX,
+        };
+        let frame = wrap_feedback(9, &report, None);
+        assert_eq!(frame.tunnel_payload().len(), FEEDBACK_SIZE);
+        assert_eq!(classify(&frame), FrameKind::Feedback);
+        assert_eq!(parse_feedback(&frame), Some((9, report, None)));
+        let timing = Timing {
+            highest: u64::MAX - 3,
+            hold_us: 5,
+            received_bytes: 6,
+            interval_us: u32::MAX,
+        };
+        let timed = wrap_feedback(10, &report, Some(&timing));
+        assert_eq!(timed.tunnel_payload().len(), TIMED_FEEDBACK_SIZE);
+        assert_eq!(parse_feedback(&timed), Some((10, report, Some(timing))));
+        // A cut-off timing block leaves a plain loss report.
+        let partial = &timed.tunnel_payload()[..TIMED_FEEDBACK_SIZE - 1];
+        assert_eq!(parse_feedback(&wrap(partial)), Some((10, report, None)));
+        assert!(parse_source(&frame, 1400).is_none());
+        assert!(parse_repair(&frame, 1400).is_none());
+        // Room to grow: trailing fields from a later version are ignored.
+        let mut longer = frame.tunnel_payload().to_vec();
+        longer.extend_from_slice(&[7; 8]);
+        assert_eq!(parse_feedback(&wrap(&longer)), Some((9, report, None)));
+        let mut longer = timed.tunnel_payload().to_vec();
+        longer.extend_from_slice(&[7; 8]);
+        assert_eq!(
+            parse_feedback(&wrap(&longer)),
+            Some((10, report, Some(timing)))
+        );
+        for len in 0..FEEDBACK_SIZE {
+            assert!(parse_feedback(&wrap(&frame.tunnel_payload()[..len])).is_none());
+        }
+        let mut reserved = frame.tunnel_payload().to_vec();
+        reserved[9] = 1;
+        assert!(parse_feedback(&wrap(&reserved)).is_none());
+        // Other values of the top kind bits stay invalid.
+        let mut other = frame.tunnel_payload().to_vec();
+        other[KIND_OFFSET] = KIND_MASK | 1;
+        assert_eq!(classify(&wrap(&other)), FrameKind::Invalid);
+        // A feedback frame is not a lossy data packet for the UDP layer.
+        assert!(!frame.is_lossy());
+    }
+
+    #[test]
     fn framing_rejects_truncation_invalid_span_and_oversized_symbols() {
         let source = source();
         let frame = wrap_source(17, &source);
@@ -282,7 +401,7 @@ mod tests {
             assert!(parse_repair(&packet, 1400).is_none());
         }
         assert!(parse_repair(&repair, symbol.len() - 1).is_none());
-        for kind in [0, SOURCE | 1, REPAIR, KIND_MASK] {
+        for kind in [0, SOURCE | 1, REPAIR, KIND_MASK, KIND_MASK | 1] {
             let mut data = frame.tunnel_payload().to_vec();
             data[KIND_OFFSET] = kind;
             assert!(parse_source(&wrap(&data), 1400).is_none());

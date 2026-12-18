@@ -584,3 +584,367 @@ async fn failed_write_closes_receive_stream_and_does_not_commit_source() {
     assert!(fec.state.lock().rx.is_none());
     assert!(sender.send(source(2, 32)).await.is_err());
 }
+
+fn adaptive_io(tunnel: Box<dyn Tunnel>, request: bool) -> (PeerConnFecIo, Arc<PeerConnFec>) {
+    let fec = Arc::new(PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            enable_udp_fec_adaptive: request,
+            ..Default::default()
+        },
+        None,
+    ));
+    let mut remote = vec![FEATURE.to_owned(), super::ADAPTIVE_FEATURE.to_owned()];
+    if !request {
+        // The other end asks for it.
+        remote.push(super::ADAPTIVE_ENABLED_FEATURE.to_owned());
+    }
+    fec.set_remote_features(&remote);
+    (PeerConnFecIo::new(tunnel, EmptyFilter, fec.clone()), fec)
+}
+
+/// Drops the source frames that `lost` picks by source ID.
+struct LoseSources<F>(F);
+
+impl<F: Fn(u64) -> bool + Send + Sync + 'static> TunnelFilter for LoseSources<F> {
+    type FilterOutput = ();
+
+    fn before_send(&self, packet: ZCPacket) -> Option<ZCPacket> {
+        if let Some((id, _)) = wire::parse_source(&packet, MAX_SYMBOL_SIZE)
+            && (self.0)(id)
+        {
+            return None;
+        }
+        Some(packet)
+    }
+
+    fn filter_output(&self) {}
+}
+
+/// A fixed pseudo-random choice per source ID, so runs are reproducible.
+fn random_loss(id: u64, per_thousand: u64) -> bool {
+    let mut x = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) % 1000 < per_thousand
+}
+
+/// Sends a steady stream from left to right until `done` holds for the
+/// sender's FEC state, and returns how many packets were sent and delivered.
+async fn run_adaptive(
+    lost: impl Fn(u64) -> bool + Send + Sync + 'static,
+    done: impl Fn(&super::PeerConnFecStats) -> bool,
+) -> (super::PeerConnFecStats, usize, usize) {
+    let (left, right) = udp_pair().await;
+    let left = Box::new(TunnelWithFilter::new(left, LoseSources(lost)));
+    let (mut left_io, left_fec) = adaptive_io(left, true);
+    let (mut right_io, right_fec) = adaptive_io(right, false);
+    assert!(left_fec.stats().adaptive && right_fec.stats().adaptive);
+    // The sender reads the loss reports on its own receive side, which a
+    // connection always keeps polling.
+    let mut left_stream = left_io.get_stream();
+    let left_reader = tokio::spawn(async move { while left_stream.next().await.is_some() {} });
+    let mut stream = right_io.get_stream();
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let counter = delivered.clone();
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(_)) = stream.next().await {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let sink = left_io.get_sink();
+    let mut sent = 0;
+    let started = Instant::now();
+    while !done(&left_fec.stats()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "adaptive FEC did not settle: {:?}",
+            left_fec.stats()
+        );
+        for _ in 0..10 {
+            sink.send(source((sent % 251) as u8, 200)).await.unwrap();
+            sent += 1;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    // Let the last repairs and recoveries land before counting.
+    sleep(Duration::from_millis(300)).await;
+    let stats = left_fec.stats();
+    let delivered = delivered.load(Ordering::Relaxed);
+    println!(
+        "adaptive FEC: sent {sent}, delivered {delivered}, repairs {} for {} sources, {stats:?}",
+        stats.tx_repairs, stats.tx_sources
+    );
+    reader.abort();
+    left_reader.abort();
+    drop((left_io, right_io, right_fec));
+    (stats, sent, delivered)
+}
+
+#[tokio::test]
+async fn adaptive_fec_needs_support_on_both_ends_and_one_request() {
+    let flags = |adaptive| Flags {
+        enable_udp_fec: true,
+        enable_udp_fec_adaptive: adaptive,
+        ..Default::default()
+    };
+    for (local, remote, expected) in [
+        // An older peer without loss reports keeps the fixed rate.
+        (true, vec![FEATURE], false),
+        // Nobody asks for it.
+        (false, vec![FEATURE, super::ADAPTIVE_FEATURE], false),
+        (true, vec![FEATURE, super::ADAPTIVE_FEATURE], true),
+        (
+            false,
+            vec![
+                FEATURE,
+                super::ADAPTIVE_FEATURE,
+                super::ADAPTIVE_ENABLED_FEATURE,
+            ],
+            true,
+        ),
+    ] {
+        let fec = PeerConnFec::new(&flags(local), None);
+        assert!(
+            fec.local_features()
+                .contains(&super::ADAPTIVE_FEATURE.to_owned())
+        );
+        fec.set_remote_features(&remote.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+        assert!(fec.stats().active);
+        assert_eq!(fec.stats().adaptive, expected, "{local} {remote:?}");
+        let now = Instant::now();
+        assert_eq!(fec.repairs_per_batch(now), super::adaptive::DEFAULT_REPAIRS);
+    }
+}
+
+#[tokio::test]
+async fn adaptive_fec_stops_sending_repairs_on_a_clean_path() {
+    let (stats, sent, delivered) =
+        run_adaptive(|_| false, |stats| stats.redundancy_percent == 0).await;
+    assert!(stats.loss_reports_rx > 0);
+    assert_eq!(stats.peer_random_loss_permille, 0);
+    assert_eq!(delivered, sent);
+}
+
+#[tokio::test]
+async fn adaptive_fec_raises_repairs_for_random_loss_and_recovers_it() {
+    let (stats, sent, delivered) = run_adaptive(
+        |id| random_loss(id, 50),
+        |stats| stats.loss_reports_rx >= 15 && stats.redundancy_percent >= 30,
+    )
+    .await;
+    assert!(
+        (30..=70).contains(&stats.peer_random_loss_permille),
+        "{stats:?}"
+    );
+    // Without FEC about 5% would be missing.
+    assert!(
+        delivered * 1000 >= sent * 990,
+        "delivered {delivered} of {sent}: {stats:?}"
+    );
+}
+
+#[tokio::test]
+async fn adaptive_fec_does_not_answer_long_loss_runs_with_more_repairs() {
+    // Ten sources in a row out of every hundred: what an overflowing queue
+    // does, not random loss.
+    let (stats, _, _) = run_adaptive(
+        |id| id % 100 < 10,
+        |stats| stats.loss_reports_rx >= 15 && stats.redundancy_percent == 0,
+    )
+    .await;
+    assert!(stats.peer_burst_loss_permille >= 50, "{stats:?}");
+    assert!(stats.peer_random_loss_permille <= 5, "{stats:?}");
+}
+
+fn pacing_io(tunnel: Box<dyn Tunnel>, pacing: Option<bool>) -> (PeerConnFecIo, Arc<PeerConnFec>) {
+    let fec = Arc::new(PeerConnFec::new(
+        &Flags {
+            enable_udp_fec: true,
+            enable_udp_pacing: pacing == Some(true),
+            ..Default::default()
+        },
+        None,
+    ));
+    let mut remote = vec![FEATURE.to_owned()];
+    if let Some(request) = pacing {
+        remote.push(super::ADAPTIVE_FEATURE.to_owned());
+        remote.push(super::PACING_FEATURE.to_owned());
+        if !request {
+            remote.push(super::PACING_ENABLED_FEATURE.to_owned());
+        }
+    }
+    fec.set_remote_features(&remote);
+    (PeerConnFecIo::new(tunnel, EmptyFilter, fec.clone()), fec)
+}
+
+/// A token bucket in front of the path, like a UDP rate limit: it passes
+/// `rate` bytes per second with bursts of up to `depth` bytes and drops the
+/// rest.
+struct Policer {
+    bucket: std::sync::Mutex<(Instant, f64)>,
+    rate: f64,
+    depth: f64,
+    passed: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+impl Policer {
+    fn new(rate: f64, depth: f64) -> Arc<Self> {
+        Arc::new(Self {
+            bucket: std::sync::Mutex::new((Instant::now(), depth)),
+            rate,
+            depth,
+            passed: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+        })
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.passed.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+        )
+    }
+}
+
+struct PolicerFilter(Arc<Policer>);
+
+impl TunnelFilter for PolicerFilter {
+    type FilterOutput = ();
+
+    fn before_send(&self, packet: ZCPacket) -> Option<ZCPacket> {
+        let policer = &self.0;
+        let len = packet.tunnel_payload().len() as f64;
+        let mut bucket = policer.bucket.lock().unwrap();
+        let now = Instant::now();
+        let refill = now.saturating_duration_since(bucket.0).as_secs_f64() * policer.rate;
+        *bucket = (now, (bucket.1 + refill).min(policer.depth));
+        if bucket.1 >= len {
+            bucket.1 -= len;
+            policer.passed.fetch_add(1, Ordering::Relaxed);
+            Some(packet)
+        } else {
+            policer.dropped.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    fn filter_output(&self) {}
+}
+
+/// Offers about three times a policer's rate in bursts for a few seconds and
+/// returns the share of packets the policer dropped once the sender had time
+/// to settle, with the sender's statistics.
+async fn run_policed(pacing: bool) -> (f64, super::PeerConnFecStats) {
+    const RATE: f64 = 1_000_000.0;
+    let policer = Policer::new(RATE, RATE * 0.05);
+    let (left, right) = udp_pair().await;
+    let left = Box::new(TunnelWithFilter::new(left, PolicerFilter(policer.clone())));
+    let (mut left_io, left_fec) = pacing_io(left, pacing.then_some(true));
+    let (mut right_io, right_fec) = pacing_io(right, pacing.then_some(false));
+    assert_eq!(left_fec.stats().pacing, pacing);
+    let mut left_stream = left_io.get_stream();
+    let mut right_stream = right_io.get_stream();
+    let readers = [
+        tokio::spawn(async move { while left_stream.next().await.is_some() {} }),
+        tokio::spawn(async move { while right_stream.next().await.is_some() {} }),
+    ];
+    let sink = left_io.get_sink();
+    let started = Instant::now();
+    let mut settled = None;
+    let mut value = 0u8;
+    while started.elapsed() < Duration::from_secs(7) {
+        if settled.is_none() && started.elapsed() >= Duration::from_secs(4) {
+            settled = Some(policer.counts());
+        }
+        // Bursts of 30 kB; a full queue drops at the sender, as the
+        // connection's send path does.
+        for _ in 0..30 {
+            value = value.wrapping_add(1);
+            let _ = sink.try_send(source(value, 1000));
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    let (passed_before, dropped_before) = settled.unwrap();
+    let (passed, dropped) = policer.counts();
+    let (passed, dropped) = (passed - passed_before, dropped - dropped_before);
+    let stats = left_fec.stats();
+    println!(
+        "policed, pacing {pacing}: passed {passed}, dropped {dropped}, \
+         bandwidth estimate {} bit/s, pacing rate {} bit/s, rtt {} us, events {}",
+        stats.bandwidth_estimate_bps,
+        stats.pacing_rate_bps,
+        stats.rtt_us,
+        stats.pacing_congestion_events,
+    );
+    for reader in readers {
+        reader.abort();
+    }
+    drop((left_io, right_io, right_fec));
+    (dropped as f64 / (passed + dropped).max(1) as f64, stats)
+}
+
+#[tokio::test]
+async fn pacing_needs_support_on_both_ends_and_one_request() {
+    let flags = |pacing| Flags {
+        enable_udp_fec: true,
+        enable_udp_pacing: pacing,
+        ..Default::default()
+    };
+    for (local, remote, expected) in [
+        // A peer with loss reports but without their timing.
+        (true, vec![FEATURE, super::ADAPTIVE_FEATURE], false),
+        (
+            false,
+            vec![FEATURE, super::ADAPTIVE_FEATURE, super::PACING_FEATURE],
+            false,
+        ),
+        (
+            true,
+            vec![FEATURE, super::ADAPTIVE_FEATURE, super::PACING_FEATURE],
+            true,
+        ),
+        (
+            false,
+            vec![
+                FEATURE,
+                super::ADAPTIVE_FEATURE,
+                super::PACING_FEATURE,
+                super::PACING_ENABLED_FEATURE,
+            ],
+            true,
+        ),
+    ] {
+        let fec = PeerConnFec::new(&flags(local), None);
+        fec.set_remote_features(&remote.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+        let stats = fec.stats();
+        assert_eq!(stats.pacing, expected, "{local} {remote:?}");
+        // Pacing alone reports loss but keeps the fixed repair rate.
+        assert!(!stats.adaptive);
+        assert_eq!(
+            fec.repairs_per_batch(Instant::now()),
+            super::adaptive::DEFAULT_REPAIRS
+        );
+        // No rate before the first report: nothing is held back.
+        assert_eq!(fec.pacing_rate(Instant::now()), None);
+    }
+}
+
+#[tokio::test]
+async fn pacing_keeps_a_burst_sender_under_a_policer() {
+    let (unpaced, _) = run_policed(false).await;
+    let (paced, stats) = run_policed(true).await;
+    assert!(unpaced > 0.3, "unpaced drop share {unpaced}");
+    // What remains comes mostly from the periodic probe above the estimate.
+    assert!(
+        paced < 0.15 && paced < unpaced / 3.0,
+        "paced drop share {paced} against {unpaced} unpaced, {stats:?}"
+    );
+    let estimate = stats.bandwidth_estimate_bps as f64;
+    assert!(
+        (4e6..=12e6).contains(&estimate),
+        "estimate {estimate} bit/s for an 8 Mbit/s policer"
+    );
+    assert!(stats.rtt_us > 0 && stats.min_rtt_us > 0, "{stats:?}");
+}

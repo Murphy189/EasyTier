@@ -136,6 +136,18 @@ the sender path spread it out. This does not isolate receiver recovery or
 ACK feedback, and does not justify changing the coding or repair trigger.
 See the performance evidence and comparison rules in the same design document.
 
+## UDP FEC adaptive repair rate and pacing
+
+Two opt-in extensions of UDP FEC, each negotiated like FEC itself and active
+only on connections with FEC. With `enable_udp_fec_adaptive`, each receiver
+reports its measured short-run loss in feedback frames and each sender sizes
+its repair rate from those reports; long loss runs are treated as congestion
+and do not raise it. With `enable_udp_pacing`, the reports also carry
+delivery timing, and each sender paces its packets at the delivery rate it
+estimates from them, probing periodically for more. Without either, a
+connection behaves exactly as basic FEC. See
+[the extension's design](docs/udp-fec-adaptive-rate.md).
+
 ## Web configuration consumers
 
 Central network management and an external Console are alternative consumers

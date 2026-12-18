@@ -89,4 +89,20 @@ message PeerConnFecStats {
   uint64 recovered = 8;
   uint64 duplicates = 9;
   uint64 invalid_packets = 10;
+  bool adaptive = 11;
+  uint32 redundancy_percent = 12;
+  uint32 peer_random_loss_permille = 13;
+  uint32 peer_burst_loss_permille = 14;
+  uint64 loss_reports_rx = 15;
+  uint64 loss_reports_tx = 16;
+  // Pacing; zero unless both ends negotiated it.
+  bool pacing = 17;
+  // The rate this end paces at now, zero while unpaced.
+  uint64 pacing_rate_bps = 18;
+  // The delivery rate the peer's reports show.
+  uint64 bandwidth_estimate_bps = 19;
+  uint32 min_rtt_us = 20;
+  uint32 rtt_us = 21;
+  // Times the estimate was cut back after loss or delay showed a limit.
+  uint64 pacing_congestion_events = 22;
 }
