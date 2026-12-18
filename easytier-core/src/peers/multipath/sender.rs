@@ -72,8 +72,13 @@ const FLOOR_RTT_MEMORY: Duration = Duration::from_secs(60);
 /// Flow bindings: buckets, and how long an idle binding is kept.
 const FLOW_BUCKETS: u64 = 4096;
 const FLOW_IDLE: Duration = Duration::from_secs(120);
-/// Added to the slowest round trip before a paused flow is placed again.
+/// Added to the round trip of a flow's path before the paused flow is
+/// placed again.
 const FLOW_SETTLE_MARGIN: Duration = Duration::from_millis(20);
+/// A flow paused this long is placed again whatever its path's round trip
+/// says: a smoothed round trip lags behind a queue that drained, and a
+/// packet reordered after such a pause costs nothing.
+const FLOW_SETTLE_MAX: Duration = Duration::from_millis(500);
 /// How fast the per-path load average follows the bytes sent.
 const LOAD_HALF_LIFE: Duration = Duration::from_millis(500);
 /// Paths kept per destination.
@@ -231,15 +236,19 @@ impl SendPath {
         self.load * 0.5f64.powf(elapsed / LOAD_HALF_LIFE.as_secs_f64())
     }
 
-    fn record(&mut self, len: usize, now: Instant) -> u32 {
+    fn record(&mut self, len: usize, probe: bool, now: Instant) -> u32 {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.history.record(seq, now);
         self.last_sent = Some(now);
         self.unanswered_since.get_or_insert(now);
-        self.load = self.decayed_load(now)
-            + len as f64 / LOAD_HALF_LIFE.as_secs_f64() * std::f64::consts::LN_2;
-        self.load_at = now;
+        if !probe {
+            // Probes go on every path; counted, they would decide between
+            // idle paths instead of the paths' delays.
+            self.load = self.decayed_load(now)
+                + len as f64 / LOAD_HALF_LIFE.as_secs_f64() * std::f64::consts::LN_2;
+            self.load_at = now;
+        }
         self.sent_packets += 1;
         self.sent_bytes += len as u64;
         seq as u32
@@ -412,11 +421,19 @@ impl Destination {
         for &index in candidates {
             let path = &mut self.paths[index];
             let rate = path.rate(now);
-            let start = path.next_free.max(now);
-            let rtt = if base { path.base_rtt() } else { path.rtt() };
-            let arrival = start.saturating_duration_since(now)
-                + Duration::from_secs_f64(len as f64 / rate)
-                + rtt / 2;
+            let mut queue = path.next_free.saturating_duration_since(now);
+            let rtt = if base {
+                // The virtual queue assumes the path drains at the rate
+                // measured for it, which a path that only carried this
+                // end's light traffic underestimates: no more is queued
+                // than its round trip shows.
+                let base_rtt = path.base_rtt();
+                queue = queue.min(path.rtt().saturating_sub(base_rtt));
+                base_rtt
+            } else {
+                path.rtt()
+            };
+            let arrival = queue + Duration::from_secs_f64(len as f64 / rate) + rtt / 2;
             if arrival < best.1 {
                 best = (index, arrival);
             }
@@ -437,24 +454,21 @@ impl Destination {
             flow.hash(&mut hasher);
             hasher.finish() % FLOW_BUCKETS
         });
-        // After a pause this long, the flow's earlier packets arrived on any
-        // path, so a new path cannot reorder them.
-        let settled = candidates
-            .iter()
-            .map(|&index| self.paths[index].rtt())
-            .max()
-            .unwrap_or(DEFAULT_RTT)
-            + FLOW_SETTLE_MARGIN;
         let mut paused = false;
         if let Some(bucket) = bucket
             && let Some((id, last)) = self.flows.get_mut(&bucket)
         {
             let idle = now.saturating_duration_since(*last);
+            // After a pause longer than the round trip of the path the
+            // flow's earlier packets took, they arrived, so another path
+            // cannot reorder them. Other paths' round trips do not matter:
+            // one swollen by a transfer would keep every flow bound.
+            let bound = self.paths.iter().position(|path| path.id == *id);
+            let settled = (bound.map_or(DEFAULT_RTT, |index| self.paths[index].rtt())
+                + FLOW_SETTLE_MARGIN)
+                .min(FLOW_SETTLE_MAX);
             if idle <= settled
-                && let Some(index) = candidates
-                    .iter()
-                    .copied()
-                    .find(|&index| self.paths[index].id == *id)
+                && let Some(index) = bound.filter(|index| candidates.contains(index))
             {
                 *last = now;
                 return index;
@@ -476,7 +490,9 @@ impl Destination {
         for &index in candidates {
             let path = &mut self.paths[index];
             let weight = path.bandwidth(now).unwrap_or(DEFAULT_RATE).max(MIN_RATE);
-            let score = path.decayed_load(now) / weight + path.rtt().as_secs_f64() * 1e-3;
+            // The share of the path's rate in use; the delay only tells
+            // apart paths equally used, such as idle ones.
+            let score = path.decayed_load(now) / weight + path.base_rtt().as_secs_f64() * 1e-3;
             if score < best.1 {
                 best = (index, score);
             }
@@ -521,7 +537,7 @@ impl Destination {
         } else {
             path.loaded = true;
         }
-        let path_seq = path.record(len, now);
+        let path_seq = path.record(len, probe, now);
         Assignment {
             key: path.info.key,
             trailer: Trailer {
