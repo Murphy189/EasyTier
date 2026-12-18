@@ -379,7 +379,13 @@ impl PeerConnFec {
         let state = self.state.lock();
         state.phase == Phase::Active
             && match header.packet_type {
-                kind if kind == PacketType::Data as u8 => true,
+                // Multipath only wraps data packets, so its packets are
+                // protected like the data they carry.
+                kind if kind == PacketType::Data as u8
+                    || kind == PacketType::MultipathData as u8 =>
+                {
+                    true
+                }
                 kind if kind == PacketType::KcpSrc as u8 || kind == PacketType::KcpDst as u8 => {
                     state.encode_kcp
                 }

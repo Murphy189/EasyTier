@@ -59,9 +59,12 @@ pub(super) fn eligible_peer(peer: &[u8]) -> bool {
     // necessarily its wire length after compression or encryption.
     // This is the receive format's capability, not the local send policy.
     // KCP and QUIC participation is selected separately during negotiation.
+    // Multipath data is only sent to peers that support multipath, and all of
+    // them accept it here.
     (PEER_MANAGER_HEADER_SIZE..=u16::MAX as usize).contains(&peer.len())
         && [
             PacketType::Data as u8,
+            PacketType::MultipathData as u8,
             PacketType::KcpSrc as u8,
             PacketType::KcpDst as u8,
             PacketType::QuicSrc as u8,
