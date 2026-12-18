@@ -60,6 +60,7 @@ impl TunnelFilter for DropFirstSource {
             Some(kind)
                 if [
                     PacketType::Data,
+                    PacketType::MultipathData,
                     PacketType::KcpSrc,
                     PacketType::KcpDst,
                     PacketType::QuicSrc,
@@ -500,6 +501,17 @@ async fn an_endpoint_without_fec_capability_keeps_both_directions_plain() {
         assert!(!server.get_conn_info().fec.unwrap().active);
         exchange(&client, &server, PacketType::Data).await;
         assert_traffic(&client, &server, &filters, 0, 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn multipath_data_is_protected_like_data() {
+    let (client, server, filters) =
+        connect_with_flags([flags(true), flags(false)], "udp", true).await;
+    exchange(&client, &server, PacketType::MultipathData).await;
+    for filter in &filters {
+        assert_eq!(filter.sources.load(Ordering::Relaxed), 2);
+        assert_eq!(filter.plain_data.load(Ordering::Relaxed), 0);
     }
 }
 
