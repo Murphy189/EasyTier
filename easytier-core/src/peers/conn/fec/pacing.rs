@@ -42,7 +42,9 @@ const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const STARTUP_GAIN: f64 = 2.0;
 const DRAIN_GAIN: f64 = 0.75;
 const CYCLE: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
-/// The start ends when the estimate grew by less than this for three reports.
+/// The start ends when the estimate grew by less than this for three reports
+/// in which this end sent at its rate: when it sent less, the inner traffic
+/// had not caught up yet, which says nothing about the path.
 const STARTUP_GROWTH: f64 = 1.25;
 const STARTUP_FLAT_REPORTS: u32 = 3;
 /// Loss above this while starting, with the delivery rate no longer
@@ -52,10 +54,10 @@ const STARTUP_LOSS: f64 = 0.05;
 const PROBE_LOSS_MARGIN: f64 = 0.02;
 /// A probe whose delivery exceeds the estimate by this much starts a new
 /// search: the estimate was limited by demand, not by the path.
-const PROBE_GROWTH: f64 = 1.2;
+const PROBE_GROWTH: f64 = 1.1;
 /// A probe that delivered at least this much more than the estimate got its
 /// extra rate through, whatever its loss.
-const PROBE_DELIVERED: f64 = 1.1;
+const PROBE_DELIVERED: f64 = PROBE_GROWTH;
 /// Queueing delay that counts as a standing queue: a quarter of the lowest
 /// round-trip time, and at least this much.
 const MIN_QUEUE_DELAY: Duration = Duration::from_millis(5);
@@ -169,8 +171,10 @@ impl RateController {
                 let growing = bandwidth >= best * STARTUP_GROWTH;
                 let (best, flat) = if growing {
                     (bandwidth, 0)
-                } else {
+                } else if limited {
                     (best, flat + 1)
+                } else {
+                    (best, flat)
                 };
                 // Random loss does not stop the delivery rate from growing;
                 // a policer does.
@@ -496,6 +500,35 @@ mod tests {
         run(&mut controller, now, 1..80, path);
         let bandwidth = controller.bandwidth().unwrap();
         assert!(bandwidth >= 8.5e6, "{bandwidth}");
+    }
+
+    #[test]
+    fn slowly_growing_demand_reaches_the_path_rate() {
+        // A 10 MB/s path and an inner flow whose demand grows by a third each
+        // report, as a TCP flow ramping up behind a long round trip.
+        let now = Instant::now();
+        let mut now_at = now;
+        let mut controller = RateController::default();
+        controller.on_report(0, &report(1000, 10), &timing(1e5), None, now);
+        let mut demand: f64 = 1e5;
+        for sequence in 1..120 {
+            let rate = controller.pacing_rate(now_at).unwrap_or(f64::MAX);
+            if rate < demand {
+                controller.set_limited();
+            }
+            let delivered = demand.min(rate).min(10e6) * 0.99;
+            demand = (demand * 1.33).min(20e6);
+            now_at += MS * 200;
+            controller.on_report(
+                sequence,
+                &report(1000, 10),
+                &timing(delivered),
+                None,
+                now_at,
+            );
+        }
+        let bandwidth = controller.bandwidth().unwrap();
+        assert!(bandwidth >= 9e6, "{bandwidth}");
     }
 
     #[test]
