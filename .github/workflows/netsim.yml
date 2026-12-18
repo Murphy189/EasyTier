@@ -88,7 +88,7 @@ jobs:
         env:
           GROUPS_INPUT: ${{ github.event.inputs.groups || 'multipath,punch,fec,combo' }}
           # netsim-latency: a quick check of idle latency on mismatched links,
-          # run four times.
+          # run four times each.
           ONLY_INPUT: ${{ github.event.inputs.only || (github.ref_name == 'netsim-latency' && 'mp_mismatched') || '' }}
           # A netsim-upstream branch carries unmodified upstream code, which
           # knows none of the new switches: only its baselines can run.
